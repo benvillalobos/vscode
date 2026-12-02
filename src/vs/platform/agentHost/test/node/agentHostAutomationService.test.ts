@@ -185,24 +185,31 @@ suite('AgentHostAutomationService', () => {
 		await service.handleCreate(createAction(resource));
 	}
 
-	test('a run creates its session with the Automation\'s name', async () => {
-		const session = URI.parse('mock:/named-run');
-		stateManager.createSession({
-			resource: session.toString(), provider: 'mock', title: '',
-			status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(),
-			defaultChat: buildDefaultChatUri(session.toString()),
-		});
-		const titles: (string | undefined)[] = [];
-		const started = new DeferredPromise<void>();
-		const service = createService({
-			createSession: async (_template, _run, _session, _activeClient, title) => { titles.push(title); return session; },
-			startSession: async () => { await started.complete(); },
-		});
-		await enableAndCreate(service);
-		await service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation: createAction().resource, requestId: 'named-run' });
-		await started.p;
-		assert.deepStrictEqual(titles, ['Review changes']);
-	});
+	for (const origin of [AutomationRunOriginKind.Manual, AutomationRunOriginKind.Trigger] as const) {
+		const triggered = origin === AutomationRunOriginKind.Trigger;
+		test(`a ${triggered ? 'recurring scheduled' : 'Run now'} run creates its session with the Automation's name`, () => runWithFakedTimers({ useFakeTimers: triggered, startTime: Date.UTC(2026, 0, 1), maxTaskCount: 100 }, async () => {
+			const session = URI.parse('mock:/named-run');
+			stateManager.createSession({
+				resource: session.toString(), provider: 'mock', title: '',
+				status: SessionStatus.Idle, createdAt: new Date().toISOString(), modifiedAt: new Date().toISOString(),
+				defaultChat: buildDefaultChatUri(session.toString()),
+			});
+			const runs: { origin: AutomationRunOriginKind; title: string | undefined }[] = [];
+			const started = new DeferredPromise<void>();
+			const service = createService({
+				createSession: async (_template, run, _session, _activeClient, title) => { runs.push({ origin: run.origin.kind, title }); return session; },
+				startSession: async () => { await started.complete(); },
+			});
+			if (triggered) {
+				await service.handleCreate({ ...createAction(), definition: scheduledDefinition() });
+			} else {
+				await enableAndCreate(service);
+				await service.runAutomation({ channel: AUTOMATION_CATALOG_URI, automation: createAction().resource, requestId: 'named-run' });
+			}
+			await started.p;
+			assert.deepStrictEqual(runs, [{ origin, title: 'Review changes' }]);
+		}));
+	}
 
 	test('silently authenticates run-linked MCP servers once per challenge', async () => {
 		const session = URI.parse('mock:/mcp-run');

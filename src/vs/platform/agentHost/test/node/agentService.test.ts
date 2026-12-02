@@ -6620,11 +6620,10 @@ suite('AgentService (node dispatcher)', () => {
 			);
 		}
 
-		async function setupTitleGeneration(copilotApiService: TestCopilotApiService): Promise<{ svc: AgentService; agent: TitleTestAgent; session: URI; db: TestSessionDatabase }> {
+		async function setupTitleGeneration<T extends TitleTestAgent = TitleTestAgent>(copilotApiService: TestCopilotApiService, agent: T = new TitleTestAgent('copilot') as T): Promise<{ svc: AgentService; agent: T; session: URI; db: TestSessionDatabase }> {
 			const db = new TestSessionDatabase();
 			const sessionDataService = createSessionDataService(db);
 			const svc = disposables.add(createDeferredTitleTestAgentService(sessionDataService, copilotApiService));
-			const agent = new TitleTestAgent('copilot');
 			disposables.add(toDisposable(() => agent.dispose()));
 			registerTestAgentProvider(svc, agent);
 			await svc.authenticate({
@@ -9337,10 +9336,26 @@ suite('AgentService (node dispatcher)', () => {
 			const automationName = 'Zebra Nightly Digest';
 			const prompt = 'Review lighthouse logs';
 
-			async function startAutomationRun(options: { keepsName?: boolean; scheduledChat?: boolean } = {}) {
+			// Like the Copilot provider, which defers a new chat's backing until its first send.
+			class ProvisionalTitleTestAgent extends TitleTestAgent {
+				private readonly _onDidMaterializeChat = new Emitter<IAgentMaterializeChatEvent>();
+				override readonly onDidMaterializeChat = this._onDidMaterializeChat.event;
+				override readonly chats: IAgentChats = withChatOverrides(getChatSurface(this), base => ({
+					createChat: (chat, context, options) => createProvisionalChat(base, chat, context, options),
+				}));
+				materialize(chat: string): void {
+					this._onDidMaterializeChat.fire({ chat: URI.parse(chat), workingDirectories: undefined, project: undefined });
+				}
+				override dispose(): void {
+					this._onDidMaterializeChat.dispose();
+					super.dispose();
+				}
+			}
+
+			async function startAutomationRun<T extends TitleTestAgent = TitleTestAgent>(options: { keepsName?: boolean; scheduledChat?: boolean; agent?: T } = {}) {
 				const copilotApiService = new TestCopilotApiService();
 				copilotApiService.responsePromise = Promise.resolve('Lighthouse log review');
-				const { svc, agent, db, session: regularSession } = await setupTitleGeneration(copilotApiService);
+				const { svc, agent, db, session: regularSession } = await setupTitleGeneration(copilotApiService, options.agent);
 				if (options.keepsName !== undefined) {
 					getConfigurationService(svc).updateRootConfig({ [AgentHostAutomationRunKeepsNameConfigKey]: options.keepsName });
 				}
@@ -9373,8 +9388,24 @@ suite('AgentService (node dispatcher)', () => {
 						return (error as Error).message;
 					}
 				};
-				return { svc, db, session, chat, regularSession, copilotApiService, title, completeTurn, rename };
+				return { svc, agent, db, session, chat, regularSession, copilotApiService, title, completeTurn, rename };
 			}
+
+			test('keeps the Automation\'s name when its provisional session materializes', async () => {
+				const { agent, db, chat, title, completeTurn } = await startAutomationRun({ agent: new ProvisionalTitleTestAgent('copilot') });
+				const beforeMaterialize = { title: title(), persistedTitle: await db.getMetadata('customTitle') };
+				agent.materialize(chat);
+				await waitForCondition(db.onDidChangeMetadata, async () => await db.getMetadata('customTitle') !== undefined, 'kept name should persist on materialize');
+				completeTurn();
+				await timeout(0);
+				assert.deepStrictEqual({
+					beforeMaterialize,
+					afterMaterialize: { title: title(), persistedTitle: await db.getMetadata('customTitle'), source: await db.getMetadata(SESSION_CUSTOM_TITLE_SOURCE_KEY) },
+				}, {
+					beforeMaterialize: { title: automationName, persistedTitle: undefined },
+					afterMaterialize: { title: automationName, persistedTitle: automationName, source: AGENT_HOST_TITLE_SOURCE_USER },
+				});
+			});
 
 			test('keeps the Automation\'s name through its first turn, later refinement and agent renames, on a host without client configuration', async () => {
 				const { svc, db, session, chat, copilotApiService, title, completeTurn, rename } = await startAutomationRun();
