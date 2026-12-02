@@ -1269,6 +1269,57 @@ suite('Automation dialog creation', () => {
 		});
 	});
 
+	test('a confirmation opened from Manage Remotes stacks above it and keeps its keyboard handling', async () => {
+		const modalEditor = document.body.appendChild(document.createElement('div'));
+		modalEditor.classList.add('monaco-modal-editor-block');
+		disposables.add(toDisposable(() => modalEditor.remove()));
+		const dialog = openDialog({}, cloudConfiguration(), undefined, undefined, true, true, true, undefined, undefined, {
+			requiresOpenEditor: () => true,
+			openManageRemotes: async () => {
+				dialog.editorService.activeEditor = upcastPartial<EditorInput>({});
+				return true;
+			},
+		});
+		dialog.container.querySelector<HTMLElement>('.automation-dialog-notification-center a.monaco-link')!.click();
+		await timeout(0);
+		const confirmation = disposables.add(new Dialog(document.body, 'Remove remote?', ['Remove', 'Cancel'], {
+			cancelId: 1,
+			buttonStyles: defaultButtonStyles,
+			checkboxStyles: defaultCheckboxStyles,
+			inputBoxStyles: defaultInputBoxStyles,
+			dialogStyles: defaultDialogStyles,
+		}));
+		const confirmed = confirmation.show();
+		let escaped: Awaited<typeof confirmed> | 'still open' = 'still open';
+		confirmed.then(result => { escaped = result; });
+		const confirmationBlock = document.body.lastElementChild as HTMLElement;
+		const cancelButton = confirmationBlock.querySelectorAll<HTMLElement>('.monaco-button')[1];
+		const zIndex = (element: HTMLElement) => Number(DOM.getWindow(element).getComputedStyle(element).zIndex);
+		const confirmationAboveChildEditor = zIndex(confirmationBlock) > zIndex(modalEditor);
+		cancelButton.focus();
+		dispatchKey(cancelButton, 'keydown', 'Tab');
+		const focusAfterTab = confirmationBlock.contains(document.activeElement) ? 'confirmation' : 'outside';
+		const focused = document.activeElement as HTMLElement;
+		for (const type of ['keydown', 'keyup']) {
+			focused.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+		}
+		await timeout(0);
+		const draftOpen = dialog.nameInput.isConnected;
+		dialog.cancelButton.click();
+		await dialog.result;
+		assert.deepStrictEqual({
+			confirmationAboveChildEditor,
+			focusAfterTab,
+			escaped,
+			draftOpen,
+		}, {
+			confirmationAboveChildEditor: true,
+			focusAfterTab: 'confirmation',
+			escaped: { button: 1, checkboxChecked: undefined },
+			draftOpen: true,
+		});
+	});
+
 	test('the remote VS Code requirement yields to warnings and is not shown when editing', async () => {
 		const remoteRunBehavior: Partial<IAutomationRemoteRunBehavior> = { requiresOpenEditor: () => true };
 		const created = openDialog({}, cloudConfiguration(), undefined, undefined, true, true, true, undefined, undefined, remoteRunBehavior);

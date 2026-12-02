@@ -115,9 +115,10 @@ const INTERVALS: { readonly value: AutomationInterval; readonly label: string }[
 export const AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS = 'automation-dialog-child-modal-editor';
 
 // Picker popups mount outside the dialog, so allow their focus targets through its focus trap.
+// Dialogs shown after a child modal editor (e.g. its confirmations) stack above it and own the keyboard.
 export function isAutomationDialogPopupTarget(relatedTarget: HTMLElement): boolean {
 	return isMobilePickerSheetTarget(relatedTarget) || !!relatedTarget.closest(
-		`.context-view, .quick-input-widget, .monaco-menu-container, .monaco-hover, .monaco-hover-content, .suggest-widget, .monaco-modal-editor-block.${AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS}`
+		`.context-view, .quick-input-widget, .monaco-menu-container, .monaco-hover, .monaco-hover-content, .suggest-widget, .monaco-modal-editor-block.${AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS}, .monaco-modal-editor-block.${AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS} ~ .monaco-dialog-modal-block:not(:has(.automation-dialog))`
 	);
 }
 
@@ -224,7 +225,9 @@ export function registerAutomationDialogKeyboardNavigation(
 
 	store.add(DOM.addDisposableListener(targetWindow, DOM.EventType.KEY_UP, (event: KeyboardEvent) => {
 		if (event.key === 'Escape') {
-			if (suppressPopupEscapeKeyUp) {
+			// A popup that is still focused, such as a confirmation dialog, handles its own Escape keyup.
+			const stillInPopup = event.target instanceof targetWindow.HTMLElement && isPopupTarget(event.target);
+			if (suppressPopupEscapeKeyUp && !stillInPopup) {
 				event.stopImmediatePropagation();
 			}
 			suppressPopupEscapeKeyUp = false;

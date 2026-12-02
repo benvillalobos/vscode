@@ -311,6 +311,11 @@
 	z-index: 2590 !important;
 }
 
+/* Standard dialogs shown from that editor (e.g. its confirmations) stay above it. */
+.automation-dialog-open .monaco-modal-editor-block.automation-dialog-child-modal-editor ~ .monaco-dialog-modal-block:not(:has(.automation-dialog)) {
+	z-index: 2595;
+}
+
 .automation-form {
 	display: flex;
 	flex-direction: column;
