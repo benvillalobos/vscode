@@ -254,6 +254,15 @@ impl AgentHostManager {
 		self.start_server().await
 	}
 
+	/// Returns whether a server process is running.
+	pub async fn is_server_running(&self) -> bool {
+		self.running
+			.lock()
+			.await
+			.as_ref()
+			.is_some_and(|server| !server.exited.is_open())
+	}
+
 	pub async fn maintain_server(self: &Arc<Self>) -> Result<(), CodeError> {
 		loop {
 			self.ensure_server().await?;

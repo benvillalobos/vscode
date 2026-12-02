@@ -1,0 +1,117 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { Throttler, disposableTimeout } from '../../../base/common/async.js';
+import { toErrorMessage } from '../../../base/common/errorMessage.js';
+import { Disposable, MutableDisposable } from '../../../base/common/lifecycle.js';
+import { dirname } from '../../../base/common/path.js';
+import { URI } from '../../../base/common/uri.js';
+import { generateUuid } from '../../../base/common/uuid.js';
+import { ILogService } from '../../log/common/log.js';
+import type { AutomationState } from '../common/state/sessionState.js';
+import { AutomationOperation } from '../common/state/protocol/channels-automation/state.js';
+import { defaultAgentHostStorageWriter, type IAgentHostStorageWriter } from './agentHostStorageService.js';
+
+/**
+ * Name of the file, next to `agent-host-storage.json`, that holds the earliest time the Automation scheduler has
+ * work. A supervising process, such as the `code agent host` CLI, reads it to restart a host that retired because
+ * it had no clients. The file never contains credentials. Provisional contract: one line, `<epochMillis> <ISO-8601>`;
+ * readers use the first token and ignore the rest. The file is absent when no scheduled work remains.
+ */
+export const AGENT_HOST_NEXT_WAKE_FILE_NAME = 'agent-host-next-wake';
+
+const PUBLISH_RETRY_DELAY_MS = 60_000;
+
+/** Receives the earliest time the Automation scheduler has work, or `undefined` when it has none. */
+export interface IAgentHostNextWakePublisher {
+	publish(nextWake: number | undefined): void;
+}
+
+/**
+ * Returns the earliest time, in epoch milliseconds, an Automation is due: the earliest pending schedule occurrence or
+ * one-time trigger of an enabled Automation that may run. Consumed one-time triggers and manual-only Automations have
+ * no pending occurrence, so they don't count.
+ */
+export function getAgentHostNextWake(catalog: AutomationState | undefined, automationsEnabled: boolean): number | undefined {
+	if (!catalog || !automationsEnabled) {
+		return undefined;
+	}
+	let next: number | undefined;
+	for (const automation of catalog.entries) {
+		if (!automation.definition.enabled || !automation.operations.includes(AutomationOperation.Run) || !automation.nextRunAt) {
+			continue;
+		}
+		const timestamp = Date.parse(automation.nextRunAt);
+		if (Number.isFinite(timestamp) && (next === undefined || timestamp < next)) {
+			next = timestamp;
+		}
+	}
+	return next;
+}
+
+/** Atomically replaces, or removes, the next-wake file whenever the published time changes. */
+export class AgentHostNextWakeFile extends Disposable implements IAgentHostNextWakePublisher {
+
+	private readonly _throttler = this._register(new Throttler());
+	private readonly _retry = this._register(new MutableDisposable());
+	/** The time last requested by the scheduler. */
+	private _desired: number | undefined;
+	/** The time the file is known to hold; `null` when unknown, such as before the first write or after a failure. */
+	private _written: number | undefined | null = null;
+	private _pending: Promise<void> = Promise.resolve();
+
+	constructor(
+		private readonly _resource: URI,
+		private readonly _logService: ILogService,
+		private readonly _writer: IAgentHostStorageWriter = defaultAgentHostStorageWriter,
+	) {
+		super();
+	}
+
+	publish(nextWake: number | undefined): void {
+		this._desired = nextWake;
+		if (this._store.isDisposed || nextWake === this._written) {
+			return;
+		}
+		this._retry.clear();
+		this._pending = this._throttler.queue(() => this._write());
+	}
+
+	/** Resolves once the latest publish has been attempted. */
+	whenIdle(): Promise<void> {
+		return this._pending;
+	}
+
+	private async _write(): Promise<void> {
+		const value = this._desired;
+		if (value === this._written) {
+			return;
+		}
+		const path = this._resource.fsPath;
+		try {
+			if (value === undefined) {
+				await this._writer.rm(path);
+				this._logService.info('[AgentHostNextWake] Cleared next wake: no scheduled Automation work');
+			} else {
+				await this._writer.mkdir(dirname(path));
+				const temporaryPath = `${path}.${generateUuid()}.tmp`;
+				try {
+					await this._writer.writeFile(temporaryPath, `${value} ${new Date(value).toISOString()}\n`);
+					await this._writer.rename(temporaryPath, path);
+				} finally {
+					await this._writer.rm(temporaryPath);
+				}
+				this._logService.info(`[AgentHostNextWake] Published next wake: ${new Date(value).toISOString()}`);
+			}
+			this._written = value;
+		} catch (error) {
+			this._written = null;
+			this._logService.error(`[AgentHostNextWake] Failed to publish next wake to ${this._resource.toString()}: ${toErrorMessage(error)}`);
+			if (!this._store.isDisposed) {
+				this._retry.value = disposableTimeout(() => this.publish(this._desired), PUBLISH_RETRY_DELAY_MS);
+			}
+		}
+	}
+}

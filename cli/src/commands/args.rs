@@ -349,6 +349,13 @@ pub struct AgentHostArgs {
 	#[clap(long)]
 	pub idle_timeout: Option<u64>,
 
+	/// Don't start the agent host server for scheduled Automation work while
+	/// no client is connected. By default, a supervisor that is still
+	/// running restarts the server shortly before the next scheduled work is
+	/// due, after the server stopped itself for lack of clients.
+	#[clap(long)]
+	pub disable_scheduled_wake: bool,
+
 	/// Optional details to connect to an existing tunnel.
 	#[clap(flatten, next_help_heading = Some("ADVANCED TUNNEL OPTIONS"))]
 	pub existing_tunnel: ExistingTunnelArgs,

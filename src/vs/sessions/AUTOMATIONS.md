@@ -211,6 +211,16 @@ Run Now submits a manual request to this authority and observes dispatch and com
 
 Disabling scheduled execution on a definition preserves manual Run Now. Disabling the Automations feature removes new-run authority without deleting definitions or automatically terminating sessions already running. On restart or re-enablement, the host applies its existing recovery and misfire rules without requiring an Agents Window.
 
+### Waking a retired CLI host
+
+A CLI-launched host (`code agent host`) runs with `--enable-remote-auto-shutdown` and retires about 5 minutes after it has no clients and no running turns, which also stops its scheduler. The host isn't kept alive for scheduled work. Instead, the scheduler publishes its next wake time, and the CLI supervisor that outlives the backend starts it again shortly before that time:
+
+- Once the scheduler has evaluated its schedule, it publishes the earliest `nextRunAt` among enabled entries that have scheduled work: a recurring schedule or a pending one-time send. Consumed one-time sends and manual-only definitions don't count. It republishes whenever the catalogue changes, including scheduling, runs, edits, enablement, one-time consumption and feature enablement, so the file is current before any retirement. With no scheduled work, or Automations disabled, the file is removed. A previous process's file stays in place until the new process has evaluated its schedule.
+- The file is `agent-host-next-wake`, next to `agent-host-storage.json` in `<user-data-dir>/User/globalStorage` (for the CLI, `<server-data-dir>/data/User/globalStorage`). It contains one line, `<epochMillis> <ISO-8601>`, and nothing else: no credentials or definition content. Writes are atomic (temporary file and rename) and skipped when the value is unchanged. A write failure is logged as an error and retried. This file contract is provisional.
+- The default supervisor watches the file while the backend isn't running and, 30 seconds before the deadline, starts it through the normal version-matched `ensure_server` path that client connections use. The restarted scheduler then claims and runs due work under its usual cursors, coalescing and misfire rules, and the backend retires again on its own afterwards. The supervisor reads the file at least once a minute, so replaced and cleared deadlines are noticed. An overdue deadline wakes the backend once, and invalid contents are ignored. The supervisor never runs Automations itself and never starts a second backend.
+- `--disable-scheduled-wake` opts out. GitHub environment mode keeps its backend running and doesn't use the file. Supervisors started with `--idle-timeout` still exit on their idle timer; the wake isn't client activity.
+- Provider readiness still applies after a wake: without usable credentials the due work waits as described above. Nothing about the wake persists or renews credentials, installs an OS service, keeps a quit app running or routes work to another host.
+
 ### Automatic disable conditions
 
 The local host accepts `disableConditions` as an optional array with at most one `afterDate` condition (`date`, an ISO 8601 timestamp). The existing AHP update action replaces the entire array; omission preserves it, and `[]` clears it without re-enabling scheduling. No separate capability, clear flag, or disable-reason state is used. The local host does not implement run-count scheduling. One-time requests do not support end dates; their send time and catch-up-once semantics remain independent of recurring automation cutoffs.
@@ -247,6 +257,7 @@ Existing AHP definitions and history are not deleted because an obsolete migrati
 6. Saved configuration is revalidated under current provider schema and policy, never treated as a grant.
 7. Retained historical archives are read-only presentation data, not execution state.
 8. Cross-host edit rejection preserves the original definition and history without partial writes.
+9. A retired CLI host is woken only for scheduled work it published, through the normal server start path; nothing keeps a backend alive for scheduled work.
 
 ## Related specifications
 

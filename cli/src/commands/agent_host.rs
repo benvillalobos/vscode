@@ -22,6 +22,7 @@ use crate::tunnels::agent_host::{
 	AgentHostSidecar, GithubEnvironmentConfig, LoopbackAuth,
 };
 use crate::tunnels::agent_host_registry::{self, AgentHostEndpointIdentity, AgentHostServerType};
+use crate::tunnels::agent_host_wake;
 use crate::tunnels::code_server::CodeServerArgs;
 use crate::tunnels::idle_timeout::{self, TokioIdleSleeper};
 use crate::tunnels::legal;
@@ -421,6 +422,27 @@ async fn run_supervisor(mut ctx: CommandContext, mut args: AgentHostArgs) -> Res
 	}
 
 	let shutdown_rx = ShutdownRequest::create_rx([ShutdownRequest::CtrlC]);
+	// Restarts the backend for scheduled Automation work after it retires
+	// for lack of clients. GitHub environments keep their backend running.
+	let next_wake_file = if args.github_environment || args.disable_scheduled_wake {
+		None
+	} else {
+		resolve_server_data_dir(&args).map(|dir| agent_host_wake::next_wake_file(&dir))
+	};
+	let scheduled_wake = async {
+		match next_wake_file {
+			Some(file) => {
+				agent_host_wake::run_wake_loop(
+					ctx.log.clone(),
+					manager.clone(),
+					file,
+					&TokioIdleSleeper,
+				)
+				.await
+			}
+			None => std::future::pending::<()>().await,
+		}
+	};
 	match (idle_timeout_duration, activity_rx) {
 		_ if args.github_environment => {
 			tokio::select! {
@@ -445,10 +467,16 @@ async fn run_supervisor(mut ctx: CommandContext, mut args: AgentHostArgs) -> Res
 						duration.as_secs()
 					);
 				}
+				_ = scheduled_wake => {}
 			}
 		}
 		_ => {
-			sidecar.serve(shutdown_rx).await?;
+			tokio::select! {
+				result = sidecar.serve(shutdown_rx) => {
+					result?;
+				}
+				_ = scheduled_wake => {}
+			}
 		}
 	}
 	sidecar.shutdown().await;
@@ -456,11 +484,10 @@ async fn run_supervisor(mut ctx: CommandContext, mut args: AgentHostArgs) -> Res
 	Ok(0)
 }
 
-fn acquire_github_environment_lock(args: &AgentHostArgs) -> Result<FileLock, AnyError> {
-	// Match server.main.ts: the backend's data directory owns the MC identity,
-	// independently of the CLI credential cache and endpoint registry.
-	let server_data_dir = args
-		.server_data_dir
+fn resolve_server_data_dir(args: &AgentHostArgs) -> Option<PathBuf> {
+	// Match server.main.ts: `--server-data-dir`, then `VSCODE_AGENT_FOLDER`,
+	// then `~/<serverDataFolderName>`.
+	args.server_data_dir
 		.as_deref()
 		.filter(|path| !path.is_empty())
 		.map(PathBuf::from)
@@ -470,12 +497,17 @@ fn acquire_github_environment_lock(args: &AgentHostArgs) -> Result<FileLock, Any
 				.map(PathBuf::from)
 		})
 		.or_else(|| dirs::home_dir().map(|home| home.join(constants::SERVER_DATA_PARENT_DIR)))
-		.ok_or_else(|| {
-			wrap(
-				"",
-				"Could not resolve the GitHub environment server data directory",
-			)
-		})?;
+}
+
+fn acquire_github_environment_lock(args: &AgentHostArgs) -> Result<FileLock, AnyError> {
+	// Match server.main.ts: the backend's data directory owns the MC identity,
+	// independently of the CLI credential cache and endpoint registry.
+	let server_data_dir = resolve_server_data_dir(args).ok_or_else(|| {
+		wrap(
+			"",
+			"Could not resolve the GitHub environment server data directory",
+		)
+	})?;
 	let user_data_dir = server_data_dir.join("data");
 	let mut builder = fs::DirBuilder::new();
 	builder.recursive(true);
