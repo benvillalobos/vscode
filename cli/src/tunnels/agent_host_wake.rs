@@ -78,9 +78,13 @@ pub struct WakeState {
 }
 
 impl WakeState {
-	/// Records that the backend was started for `deadline`.
-	pub fn mark_woken(&mut self, deadline: u64) {
-		self.woken_for = Some(deadline);
+	/// Records that the backend was started for `deadline` at `now_ms`. Only a
+	/// start at or after the deadline suppresses it: after an early start,
+	/// the backend may still stop before the deadline without replacing it.
+	pub fn mark_woken(&mut self, deadline: u64, now_ms: u64) {
+		if now_ms >= deadline {
+			self.woken_for = Some(deadline);
+		}
 	}
 }
 
@@ -99,6 +103,7 @@ pub fn decide(
 		return WakeDecision::Wait(POLL_INTERVAL);
 	}
 	let Some(contents) = contents else {
+		state.woken_for = None;
 		return WakeDecision::Wait(POLL_INTERVAL);
 	};
 	let Some(deadline) = parse_next_wake(contents) else {
@@ -145,13 +150,8 @@ pub async fn run_wake_loop(
 	loop {
 		let contents = tokio::fs::read_to_string(&file).await.ok();
 		let running = manager.is_server_running().await;
-		match decide(
-			&mut state,
-			contents.as_deref(),
-			running,
-			now_ms(),
-			Some(&log),
-		) {
+		let now = now_ms();
+		match decide(&mut state, contents.as_deref(), running, now, Some(&log)) {
 			WakeDecision::Wait(duration) => sleeper.sleep(duration).await,
 			WakeDecision::Wake(deadline) => {
 				info!(
@@ -160,7 +160,7 @@ pub async fn run_wake_loop(
 				);
 				match manager.ensure_server().await {
 					Ok(_) => {
-						state.mark_woken(deadline);
+						state.mark_woken(deadline, now);
 						info!(
 							log,
 							"Agent host started for scheduled work due at {} (epoch ms)", deadline
@@ -233,7 +233,7 @@ mod tests {
 			decide(&mut state, Some(&contents), false, deadline - 30_000, None),
 			WakeDecision::Wake(deadline)
 		);
-		state.mark_woken(deadline);
+		state.mark_woken(deadline, deadline);
 		assert_eq!(
 			decide(&mut state, Some(&contents), false, deadline + MINUTE, None),
 			WakeDecision::Wait(POLL_INTERVAL)
@@ -248,7 +248,7 @@ mod tests {
 			decide(&mut state, Some(&overdue), false, 100 * MINUTE, None),
 			WakeDecision::Wake(MINUTE)
 		);
-		state.mark_woken(MINUTE);
+		state.mark_woken(MINUTE, 100 * MINUTE);
 		assert_eq!(
 			decide(&mut state, Some(&overdue), false, 101 * MINUTE, None),
 			WakeDecision::Wait(POLL_INTERVAL)
@@ -263,6 +263,41 @@ mod tests {
 				None
 			),
 			WakeDecision::Wake(200 * MINUTE)
+		);
+	}
+
+	#[test]
+	fn an_early_wake_is_retried_once_overdue_if_the_backend_stopped_without_replacing_it() {
+		let mut state = WakeState::default();
+		let deadline = 10 * MINUTE;
+		let contents = format!("{deadline} x");
+		let early = deadline - 30_000;
+		assert_eq!(
+			decide(&mut state, Some(&contents), false, early, None),
+			WakeDecision::Wake(deadline)
+		);
+		state.mark_woken(deadline, early);
+		let overdue = deadline + MINUTE;
+		assert_eq!(
+			decide(&mut state, Some(&contents), false, overdue, None),
+			WakeDecision::Wake(deadline)
+		);
+		state.mark_woken(deadline, overdue);
+		assert_eq!(
+			decide(&mut state, Some(&contents), false, overdue + MINUTE, None),
+			WakeDecision::Wait(POLL_INTERVAL)
+		);
+		// Clearing the file forgets the suppressed deadline.
+		decide(&mut state, None, false, overdue + MINUTE, None);
+		assert_eq!(
+			decide(
+				&mut state,
+				Some(&contents),
+				false,
+				overdue + 2 * MINUTE,
+				None
+			),
+			WakeDecision::Wake(deadline)
 		);
 	}
 
