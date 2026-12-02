@@ -67,7 +67,7 @@ import { readChatSurfaceMeta, withChatSurfaceMeta } from '../common/meta/agentCh
 import { AH_META_DEV_CONTAINER_WORKTREE_DB_KEY, readAgentDevContainerWorktreeMetadata, withAgentDevContainerWorktreeMetadata } from '../common/meta/agentDevContainerWorktreeMeta.js';
 import { readCodexSessionModel, withCodexSessionModel } from '../common/meta/codexSessionModel.js';
 import { IRemoteSessionOrigin, parseRemoteSessionOrigin, readRemoteSessionOrigin, REMOTE_SESSION_ORIGIN_METADATA_KEY, withRemoteSessionOrigin } from '../common/meta/agentRemoteSessionMeta.js';
-import type { SessionOrigin } from '../common/state/protocol/channels-session/state.js';
+import { SessionOriginKind, type SessionOrigin } from '../common/state/protocol/channels-session/state.js';
 import { getLegacySessionInitiator, parseSessionInitiator, readSessionInitiator, SESSION_INITIATOR_METADATA_KEY, withSessionInitiator } from '../common/meta/agentSessionInitiatorMeta.js';
 import { AgentConfigurationService } from './agentConfigurationService.js';
 import { agentModelConfigurationReportKey } from '../common/agentModelConfiguration.js';
@@ -82,7 +82,7 @@ import { IAgentHostWorktreeCleanupService } from './agentHostWorktreeCleanupServ
 import type { IScratchFolder } from './agentHostScratchFolderDatabase.js';
 import type { WorktreeRemovalMode } from './agentHostWorktreeRemovalDatabase.js';
 import { AgentHostAutomationService, enqueueAutomationConversation } from './agentHostAutomationService.js';
-import { agentHostAutomationSessionOrigin, getAgentHostScheduledChat } from '../common/meta/agentHostAutomationsMeta.js';
+import { agentHostAutomationSessionOrigin, getAgentHostScheduledChat, isAgentHostScheduledChatOrigin } from '../common/meta/agentHostAutomationsMeta.js';
 import { createAgentChatContext, createAgentChatCreationContext, inheritedChatFolders } from './agentChatContext.js';
 import { captureCredentialSource, parseCredentialPrincipal, type IAgentHostAuthenticationScope, type IAgentHostCredentialSource } from '../common/agentHostCredentials.js';
 import { AgentHostDebugLogsCollector, type IAgentHostDebugLogsEnvironment } from './agentHostDebugLogs.js';
@@ -119,6 +119,7 @@ import { AgentServerToolHost } from './shared/agentServerToolHost.js';
 import { type IAddSessionWorkingDirectoryOptions, type IAgentServiceSessionServerToolAccessor, type IPreparedChatWorkingDirectory, type IChatContextSnapshot, type IRenameTitleResult, type ISessionCreationDefaults, type ISessionServerToolMove, type SessionServerToolMoveAnchor, validateRenameTitle } from './shared/sessionServerTools.js';
 import { AGENT_HOST_TITLE_SOURCE_AGENT, AGENT_HOST_TITLE_SOURCE_AUTO, AGENT_HOST_TITLE_SOURCE_USER, customChatTitleMetadataKey, customChatTitleSourceMetadataKey, parseSessionWorkingDirectories, persistSessionMetadataValues, SESSION_ARTIFACTS_KEY, SESSION_CUSTOM_TITLE_KEY, SESSION_CUSTOM_TITLE_SOURCE_KEY, SESSION_WORKING_DIRECTORIES_KEY, SESSION_ORIGIN_KEY } from './shared/persistSessionMetadata.js';
 import { type IArtifactServerToolAccessor } from './shared/artifactServerTools.js';
+import { ArtifactTurnInitiator, getArtifactTurnSource } from './shared/artifactTurnProvenance.js';
 import { SessionArtifacts } from './shared/sessionArtifacts.js';
 import { readSessionAdditionalWorktrees, writeSessionAdditionalWorktrees, type ISessionAdditionalWorktree } from './shared/sessionAdditionalWorktrees.js';
 import { sessionWorktreeFolderRepositoryRoot, WORKTREE_FOLDERS_KEY, withSessionWorktreeFolders } from './shared/sessionWorktreeFolders.js';
@@ -165,7 +166,7 @@ import { IAgentHostOTelService } from '../common/otel/agentHostOTelService.js';
 import { AgentHostAuthenticationService, SESSION_CREDENTIAL_PRINCIPAL_KEY } from './agentHostAuthenticationService.js';
 import { updateAgentHostTelemetryLevelFromConfig } from './agentHostTelemetryService.js';
 import type { IAgentHostCopilotSkuClassification, IAgentHostCopilotSkuTelemetry } from './agentHostTelemetryReporter.js';
-import { AgentHostArtifactToolsConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostChatResourcesConfigKey, AgentHostCodexEnabledConfigKey, AgentHostEditTelemetryEnabledConfigKey, AgentHostExternalSessionsMode, AgentHostSessionModelOptionsConfigKey, AgentHostShowExternalSessionsConfigKey, platformRootSchema } from '../common/agentHostSchema.js';
+import { AgentHostArtifactToolsConfigKey, AgentHostAutomationRunKeepsNameConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostChatResourcesConfigKey, AgentHostCodexEnabledConfigKey, AgentHostEditTelemetryEnabledConfigKey, AgentHostExternalSessionsMode, AgentHostSessionModelOptionsConfigKey, AgentHostShowExternalSessionsConfigKey, platformRootSchema } from '../common/agentHostSchema.js';
 import { supersedeTitleGenerationStrategyForLegacyUpdate } from '../common/titleGenerationConfiguration.js';
 import { IAgentHostChangesetService, CHANGES_SUMMARY_METADATA_KEYS, getChatChangesSummaryMetadataKey, META_CHANGES_SUMMARY } from '../common/agentHostChangesetService.js';
 import { GIT_DB_METADATA_KEYS, IAgentHostGitStateService, META_GIT_DATA_STATE, META_GIT_STATE, META_GITHUB_DATA_STATE, META_GITHUB_STATE, META_SOURCE_CONTROL_STATE } from '../common/agentHostGitStateService.js';
@@ -1152,6 +1153,8 @@ export class AgentService extends Disposable implements IAgentService {
 	private readonly _pinnedSessions = new Map<string, number>();
 	private readonly _chatMovability: AgentHostChatMovability;
 	private readonly _defaultChatBackingWrites = new Map<string, Promise<void>>();
+	/** Kept Automation run names of provisional sessions, persisted once the session materializes. */
+	private readonly _pendingKeptAutomationRunTitles = new Map<string, string>();
 	private readonly _chatHistoryRefreshes = this._register(new ThrottlerByKey<string>());
 	private readonly _chatWatches = this._register(new DisposableResourceMap());
 	/** Owning session of each watched chat, recorded when the watch starts. */
@@ -1408,20 +1411,25 @@ export class AgentService extends Disposable implements IAgentService {
 				}
 				return { session: await this._mintSessionUri(provider, undefined), provider: provider.id };
 			},
-			createSession: (template, run, session, activeClient) => this._createSessionWithOrigin({
-				legacyChatUris: undefined,
-				session,
-				provider: template.provider,
-				model: template.model,
-				agent: template.agent,
-				activeClient,
-				workingDirectories: template.workingDirectories?.map(resource => URI.parse(resource)),
-				config: template.config,
-				_meta: {
-					automation: run.automation,
-					automationRun: run.resource,
-				},
-			}, agentHostAutomationSessionOrigin(run.automation, run.resource, !!getAgentHostScheduledChat(run))),
+			createSession: (template, run, session, activeClient, title) => {
+				const scheduledChat = !!getAgentHostScheduledChat(run);
+				// A scheduled chat is a captured user request, so it keeps ordinary chat naming.
+				const keptTitle = !scheduledChat && title?.trim() && this._automationRunKeepsName() ? title : undefined;
+				return this._createSessionWithOrigin({
+					legacyChatUris: undefined,
+					session,
+					provider: template.provider,
+					model: template.model,
+					agent: template.agent,
+					activeClient,
+					workingDirectories: template.workingDirectories?.map(resource => URI.parse(resource)),
+					config: template.config,
+					_meta: {
+						automation: run.automation,
+						automationRun: run.resource,
+					},
+				}, agentHostAutomationSessionOrigin(run.automation, run.resource, scheduledChat), keptTitle);
+			},
 			getRecoverableSessionProvider: async (session, expectedProvider) => {
 				const registration = await this._orchestratorDatabase.getSessionV2Registration(session.toString());
 				if (!registration || (await this._sessionRegistry.listProvisional()).has(session.toString())) {
@@ -2590,7 +2598,7 @@ export class AgentService extends Disposable implements IAgentService {
 				await this._requireNonScratchChatFolder(session, directory, 'createChat');
 				return this.prepareChatWorkingDirectory(session, directory, options);
 			},
-			renameChat: (session, chat, title) => this._renameChatFromTool(session, chat, title),
+			renameChat: (session, chat, title, callerChat) => this._renameChatFromTool(session, chat, title, callerChat),
 			reportToolError: (toolName, error) => this._logService.error(`[AgentService] ${toolName} failed after the tool returned: ${toErrorMessage(error)}`),
 			archiveSession: session => this._dispatchServerToolAction(session.toString(), { type: ActionType.SessionIsArchivedChanged, isArchived: true }),
 			archiveChat: chat => this._dispatchServerToolAction(chat.toString(), { type: ActionType.ChatIsArchivedChanged, isArchived: true }),
@@ -3509,11 +3517,14 @@ export class AgentService extends Disposable implements IAgentService {
 		}
 	}
 
-	private async _renameChatFromTool(session: URI, chat: URI, title: string): Promise<IRenameTitleResult> {
+	private async _renameChatFromTool(session: URI, chat: URI, title: string, callerChat?: URI): Promise<IRenameTitleResult> {
 		validateRenameTitle(title, SessionServerToolName.RenameChat);
 		const isDefaultChat = this._chatOwnership.isDefaultChat(session.toString(), chat.toString());
 		if (!isDefaultChat && !await this._peerChatExists(session, chat)) {
 			throw new Error(`Invalid ${SessionServerToolName.RenameChat} input: chat must match a known non-default chat.`);
+		}
+		if (isDefaultChat && this._isKeptAutomationRunTitle(session, callerChat)) {
+			throw new Error(`${SessionServerToolName.RenameChat} is unavailable: this automation run keeps its automation's name. A person can still rename it.`);
 		}
 
 		if (isDefaultChat) {
@@ -6881,17 +6892,57 @@ export class AgentService extends Disposable implements IAgentService {
 		return this._createSessionWithOrigin(config);
 	}
 
-	private _createSessionWithOrigin(config: IAgentServiceCreateSessionConfig | undefined, origin?: SessionOrigin): Promise<URI> {
+	private _createSessionWithOrigin(config: IAgentServiceCreateSessionConfig | undefined, origin?: SessionOrigin, keptTitle?: string): Promise<URI> {
 		const provider = this._providerService.resolveProvider(config?.provider);
 		if (provider && config?.session && this._providerService.getProviderForSession(config.session) === provider) {
 			this._cancelPendingSessionGc(config.session);
 		}
 		return config?.session
-			? this._sessionCreationSequencer.queue(AgentSession.id(config.session), () => this._createSession(config, origin))
-			: this._createSession(config, origin);
+			? this._sessionCreationSequencer.queue(AgentSession.id(config.session), () => this._createSession(config, origin, keptTitle))
+			: this._createSession(config, origin, keptTitle);
 	}
 
-	private async _createSession(config: IAgentServiceCreateSessionConfig | undefined, origin?: SessionOrigin): Promise<URI> {
+	/**
+	 * Whether Automation run sessions keep their Automation's name. On unless a
+	 * client explicitly turns it off, so a headless host keeps the default.
+	 */
+	private _automationRunKeepsName(): boolean {
+		return this._configurationService.getRootValue(platformRootSchema, AgentHostAutomationRunKeepsNameConfigKey) !== false;
+	}
+
+	/**
+	 * Whether an agent-initiated rename of an Automation run's default chat must
+	 * keep the run's name: the session is a non-scheduled-chat Automation run and
+	 * the turn in `callerChat` (the chat that invoked the tool) was not sent by a
+	 * person. A rename without a calling chat is never person-initiated.
+	 */
+	private _isKeptAutomationRunTitle(session: URI, callerChat: URI | undefined): boolean {
+		const origin = this._stateManager.getSessionSummary(session.toString())?.origin;
+		if (origin?.kind !== SessionOriginKind.Automation || isAgentHostScheduledChatOrigin(origin) || !this._automationRunKeepsName()) {
+			return false;
+		}
+		return !callerChat || getArtifactTurnSource(this._stateManager, callerChat.toString()).initiator !== ArtifactTurnInitiator.Person;
+	}
+
+	/** Persists a creation-time title (an imported title or kept Automation run name) as user-sourced so no automatic path replaces it. */
+	private async _persistUserSourcedInitialTitle(session: URI, defaultChat: URI, title: string): Promise<void> {
+		await this._peerChatStore.persistMetadata(session, defaultChat, {
+			[SESSION_CUSTOM_TITLE_KEY]: title,
+			[SESSION_CUSTOM_TITLE_SOURCE_KEY]: AGENT_HOST_TITLE_SOURCE_USER,
+		});
+		await this._peerChatStore.persistMetadata(session, session, {
+			[SESSION_CUSTOM_TITLE_KEY]: title,
+			[SESSION_CUSTOM_TITLE_SOURCE_KEY]: AGENT_HOST_TITLE_SOURCE_USER,
+		});
+		await this._persistOrderedListVisibleSessionState(session, {
+			[SESSION_CUSTOM_TITLE_KEY]: title,
+			[SESSION_CUSTOM_TITLE_SOURCE_KEY]: AGENT_HOST_TITLE_SOURCE_USER,
+			[customChatTitleMetadataKey(defaultChat.toString())]: title,
+			[customChatTitleSourceMetadataKey(defaultChat.toString())]: AGENT_HOST_TITLE_SOURCE_USER,
+		});
+	}
+
+	private async _createSession(config: IAgentServiceCreateSessionConfig | undefined, origin?: SessionOrigin, keptTitle?: string): Promise<URI> {
 		// A model router is chosen per turn when it is sent; a session starts on the provider's default.
 		if (config && isModelRouterModelId(config.model?.id)) {
 			config = { ...config, model: undefined };
@@ -7082,7 +7133,7 @@ export class AgentService extends Disposable implements IAgentService {
 		// can disappear from the picker permanently.
 		const provisionalState = isIdleProvisional
 			? (() => {
-				const summary = this._buildInitialSummary(provider, session, config, created, '', origin);
+				const summary = this._buildInitialSummary(provider, session, config, created, keptTitle ?? '', origin);
 				const state = this._stateManager.createSession(summary, { emitNotification: false });
 				state.config = sessionConfig;
 				state.activeClients = config?.activeClient ? [config.activeClient] : [];
@@ -7155,11 +7206,18 @@ export class AgentService extends Disposable implements IAgentService {
 			// Provisional sessions do not emit `sessionAdded` or `SessionReady`
 			// until `onDidMaterializeChat`, but their in-memory state exists
 			// immediately so clients can stream config and model changes first.
-			const summary = this._buildInitialSummary(provider, session, config, created, '', origin);
+			const summary = this._buildInitialSummary(provider, session, config, created, keptTitle ?? '', origin);
 			const state = provisionalState ?? this._stateManager.createSession(summary, { emitNotification: true });
 			if (!provisionalState) {
 				state.config = sessionConfig;
 				state.activeClients = config?.activeClient ? [config.activeClient] : [];
+			}
+			// A kept Automation run name is never replaced by first-message seeding, refinement or rename reminders.
+			if (keptTitle !== undefined) {
+				this._sideEffects.markTitleRenamed(summary.resource);
+				if (created.provisional) {
+					this._pendingKeptAutomationRunTitles.set(session.toString(), keptTitle);
+				}
 			}
 		}
 		// Discovery is asynchronous, so publish the result for clients that subscribed while it was in flight.
@@ -7202,20 +7260,9 @@ export class AgentService extends Disposable implements IAgentService {
 			}
 			const retainedTitle = config?.importConversation?.title;
 			if (retainedTitle?.trim()) {
-				await this._peerChatStore.persistMetadata(session, defaultChat, {
-					[SESSION_CUSTOM_TITLE_KEY]: retainedTitle,
-					[SESSION_CUSTOM_TITLE_SOURCE_KEY]: AGENT_HOST_TITLE_SOURCE_USER,
-				});
-				await this._peerChatStore.persistMetadata(session, session, {
-					[SESSION_CUSTOM_TITLE_KEY]: retainedTitle,
-					[SESSION_CUSTOM_TITLE_SOURCE_KEY]: AGENT_HOST_TITLE_SOURCE_USER,
-				});
-				await this._persistOrderedListVisibleSessionState(session, {
-					[SESSION_CUSTOM_TITLE_KEY]: retainedTitle,
-					[SESSION_CUSTOM_TITLE_SOURCE_KEY]: AGENT_HOST_TITLE_SOURCE_USER,
-					[customChatTitleMetadataKey(defaultChat.toString())]: retainedTitle,
-					[customChatTitleSourceMetadataKey(defaultChat.toString())]: AGENT_HOST_TITLE_SOURCE_USER,
-				});
+				await this._persistUserSourcedInitialTitle(session, defaultChat, retainedTitle);
+			} else if (keptTitle !== undefined) {
+				await this._persistUserSourcedInitialTitle(session, defaultChat, keptTitle);
 			}
 			// Persist the host-owned workspace-less marker once the session DB
 			// exists; provisional sessions defer this to `_onDidMaterializeChat`.
@@ -11568,6 +11615,16 @@ export class AgentService extends Disposable implements IAgentService {
 		// Persist the AH-owned workspace-less marker now that the session has a
 		// real on-disk database (deferred from create for provisional sessions).
 		this._queueCatalogSync(session, this._creationMetadataOverrides(state._meta));
+		const keptTitle = this._pendingKeptAutomationRunTitles.get(sessionKey);
+		if (keptTitle !== undefined && state.defaultChat) {
+			this._pendingKeptAutomationRunTitles.delete(sessionKey);
+			const defaultChat = URI.parse(state.defaultChat);
+			// After the default chat's backing exists, so the title lands in its real database.
+			void (this._defaultChatBackingWrites.get(sessionKey) ?? Promise.resolve())
+				.catch(() => undefined)
+				.then(() => this._persistUserSourcedInitialTitle(session, defaultChat, keptTitle))
+				.catch(err => this._logService.warn(`[AgentService] Failed to persist the kept Automation run name of ${sessionKey}`, err));
+		}
 		// The provider now has a real backing for this session, so it is no longer
 		// provisional. Clearing is retried but still best-effort: a clear that never
 		// lands leaves the marker set, which is why suppression additionally
@@ -12135,6 +12192,7 @@ export class AgentService extends Disposable implements IAgentService {
 				this._clearDownloadProgressInterest(session.toString());
 			}
 			this._sideEffects.clearSessionTitleState(session.toString(), sessionChats.map(chat => chat.resource));
+			this._pendingKeptAutomationRunTitles.delete(session.toString());
 			this._chatContributions.disposeSessionState(session.toString());
 			traceStage('drainSessionData');
 			await this._whenSessionDataIdle(session);

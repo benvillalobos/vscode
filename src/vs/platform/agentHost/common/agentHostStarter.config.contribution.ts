@@ -42,8 +42,10 @@ import {
 	AgentHostSystemProxyEnabledSettingId,
 	AgentHostWorkspaceSnapshotEnabledSettingId,
 	AgentHostMcpSkillsEnabledSettingId,
+	AgentHostAutomationRunKeepsNameSettingId,
 } from './agentService.js';
 import {
+	AgentHostAutomationRunKeepsNameConfigKey,
 	AgentHostAhpJsonlLoggingEnabledConfigKey,
 	AgentHostAgentOrchestrationLimitsConfigKey,
 	AgentHostSessionModelOptionsConfigKey,
@@ -295,6 +297,15 @@ configurationRegistry.registerConfiguration({
 			tags: ['experimental', 'advanced'],
 			experiment: { mode: 'auto' },
 			agentHost: { key: AgentHostMarkdownPlanRichLinksEnabledConfigKey },
+		},
+		[AgentHostAutomationRunKeepsNameSettingId]: {
+			type: 'boolean',
+			description: nls.localize('chat.automations.runSessions.keepAutomationName', "Controls whether automation run sessions keep the automation's name as their title. When disabled, a run is named from its first message and the agent may rename it, like other chats. Manual renames always apply."),
+			default: true,
+			scope: ConfigurationScope.APPLICATION,
+			tags: ['experimental'],
+			experiment: { mode: 'auto' },
+			agentHost: { key: AgentHostAutomationRunKeepsNameConfigKey },
 		},
 		[ModelRouterEnabledSettingId]: {
 			type: 'boolean',

@@ -714,6 +714,8 @@ export type AgentHostSessionModelOptions = typeof agentHostSessionModelOptionsVa
 /** Root config key forwarded from the renderer for the artifact tools and their instruction. */
 export const AgentHostArtifactToolsConfigKey = 'artifactTools';
 export const AgentHostChatResourcesConfigKey = 'chatResources';
+/** Root config key: whether Automation run sessions keep the Automation's name as their title. Read as on unless explicitly `false`. */
+export const AgentHostAutomationRunKeepsNameConfigKey = 'automationRunKeepsName';
 export const AgentHostArtifactIntegrationsConfigKey = 'artifactIntegrations';
 export const AgentHostGitHubArtifactIgnoredChecksConfigKey = 'githubArtifactMarkReadyIgnoredChecks';
 
@@ -1152,6 +1154,12 @@ export const platformRootSchema = createSchema({
 		title: localize('agentHost.config.chatResources.title', "Chat Resources"),
 		description: localize('agentHost.config.chatResources.description', "Whether agents can choose how the chat shows the files they record, such as above the chat input."),
 		default: false,
+	}),
+	[AgentHostAutomationRunKeepsNameConfigKey]: schemaProperty<boolean>({
+		type: 'boolean',
+		title: localize('agentHost.config.automationRunKeepsName.title', "Automation Run Names"),
+		description: localize('agentHost.config.automationRunKeepsName.description', "Whether an automation's run sessions keep the automation's name instead of being renamed from their first message or by the agent."),
+		default: true,
 	}),
 	[AgentHostArtifactIntegrationsConfigKey]: schemaProperty<boolean>({
 		type: 'boolean',

@@ -180,6 +180,8 @@ export const AgentHostMcpToolRoutingEnabledSettingId = 'chat.agentHost.experimen
 
 /** Configuration key enabling rich-link guidance for Markdown plan documents. */
 export const AgentHostMarkdownPlanRichLinksEnabledSettingId = 'chat.agentHost.experimental.markdownPlanRichLinks';
+/** Whether Automation run sessions keep the Automation's name instead of automatic first-turn or agent renames. */
+export const AgentHostAutomationRunKeepsNameSettingId = 'chat.automations.runSessions.keepAutomationName';
 
 /** Configuration key enabling the initial workspace file-name snapshot in Copilot agent-host chats. */
 export const AgentHostWorkspaceSnapshotEnabledSettingId = 'chat.experimental.workspaceSnapshot';

@@ -53,7 +53,7 @@ import { createInMemoryFileService } from '../../../files/test/common/inMemoryFi
 import { AgentPermissionKind, AgentChatMigrationDeferred, AgentSession, type AgentChatMigrationResult, type AuthenticateParams, type IAgentResolveChatConfigParams, AgentWorkingDirectoryChangedError, GITHUB_COPILOT_PROTECTED_RESOURCE, GITHUB_REPO_PROTECTED_RESOURCE, SubagentChatSignal, resolveAgentChatContext, resolveAgentChatOrigin, resolveSessionBackedStorage, type IAgent, type IAgentAdoptedWorktree, type IAgentChatAdoptionResult, type IAgentChatCanvasWatchHost, type IAgentChatContext, type IAgentChatDataChange, type IAgentChatMetadata, type IAgentChatMetadataOptions, type IAgentChats, type IAgentCreateChatForkSource, type IAgentCreateChatOptions, type IAgentCreateChatRequestOptions, type IAgentCapabilities, type IAgentCreateChatResult, type IAgentCreateSessionConfig, type IAgentCreateSessionResult, type IAgentDescriptor, type IAgentDiscoveredChat, type IAgentListedChat, type IAgentLegacyChat, type IAgentMaterializeChatEvent, type IAgentSessionMetadata, type IAgentSpawnChatEvent, fixedChatOwnerRef, type IAgentImportChatOptions, type IAgentImportedChat, type IAgentChatHistoryChange, type IAgentWarmChatSelection } from '../../common/agent.js';
 import { AgentHostPrewarmSessionsSettingId, IConnectionTrackerService } from '../../common/agentService.js';
 import { AgentHostClientType } from '../../common/agentHostClientInfo.js';
-import { AgentHostActiveAgentTitleGenerationConfigKey, platformRootSchema, platformSessionSchema, AgentHostDeferredTitleGenerationConfigKey, AgentHostTitleGenerationConfigKey, AgentHostAutoArchiveMergedSessionsAfterDaysConfigKey, AgentHostAutoDeleteArchivedMergedSessionsAfterDaysConfigKey, AgentHostArtifactIntegrationsConfigKey, AgentHostArtifactToolsConfigKey, AgentHostAutoAttachPullRequestsConfigKey, AgentHostChatResourcesConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostExternalSessionsMode, AgentHostPrewarmSessionsConfigKey, AgentHostShowExternalSessionsConfigKey, AgentHostWorkspaceTrustConfigKey, AgentHostGitTurnCheckpointsConfigKey } from '../../common/agentHostSchema.js';
+import { AgentHostActiveAgentTitleGenerationConfigKey, platformRootSchema, platformSessionSchema, AgentHostDeferredTitleGenerationConfigKey, AgentHostTitleGenerationConfigKey, AgentHostAutoArchiveMergedSessionsAfterDaysConfigKey, AgentHostAutoDeleteArchivedMergedSessionsAfterDaysConfigKey, AgentHostArtifactIntegrationsConfigKey, AgentHostArtifactToolsConfigKey, AgentHostAutomationRunKeepsNameConfigKey, AgentHostAutoAttachPullRequestsConfigKey, AgentHostChatResourcesConfigKey, AgentHostCanvasesEnabledConfigKey, AgentHostExternalSessionsMode, AgentHostPrewarmSessionsConfigKey, AgentHostShowExternalSessionsConfigKey, AgentHostWorkspaceTrustConfigKey, AgentHostGitTurnCheckpointsConfigKey } from '../../common/agentHostSchema.js';
 import { resolveTitleGenerationStrategy } from '../../common/titleGenerationConfiguration.js';
 import { buildAnnotationsUri } from '../../common/annotationsUri.js';
 import { buildCanvasUri } from '../../common/canvasUri.js';
@@ -112,6 +112,8 @@ import { AGENT_HOST_TELEMETRY_FLUSH_TIMEOUT_MS, AgentHostTelemetryService } from
 import type { IAgentHostChatContribution, IAgentHostChatContributionContext, IAgentHostChatContributions } from '../../common/agentHostChatContributionsService.js';
 import { AgentHostSystemWakeService } from '../../node/agentHostSystemWakeService.js';
 import type { IAgentHostTurnTracker } from '../../node/agentHostTurnTracker.js';
+import { AutomationRunOriginKind, AutomationRunStatus, type AutomationRunState } from '../../common/state/protocol/channels-automation-run/state.js';
+import { withAgentHostScheduledChat } from '../../common/meta/agentHostAutomationsMeta.js';
 import { AGENT_HOST_TITLE_SOURCE_AGENT, AGENT_HOST_TITLE_SOURCE_AUTO, AGENT_HOST_TITLE_SOURCE_USER, customChatTitleMetadataKey, customChatTitleSourceMetadataKey, SESSION_ARTIFACTS_KEY, SESSION_CUSTOM_TITLE_KEY, SESSION_CUSTOM_TITLE_SOURCE_KEY, SESSION_ORIGIN_KEY, SESSION_WORKING_DIRECTORIES_KEY } from '../../node/shared/persistSessionMetadata.js';
 import { SCHEDULED_WORK_WAKE_SETTLE_MS } from '../../common/agentHostWakeNetworkMonitor.js';
 import { AgentHostMacAccessibilityTrustService } from '../../node/agentHostMacAccessibilityTrustService.js';
@@ -9330,6 +9332,111 @@ suite('AgentService (node dispatcher)', () => {
 				}, { title: 'User chosen title', persistedTitle: 'User chosen title', source: AGENT_HOST_TITLE_SOURCE_AGENT, calls: phase === 'before' ? 0 : 1 });
 			});
 		}
+
+		suite('Automation run names', () => {
+			const automationName = 'Zebra Nightly Digest';
+			const prompt = 'Review lighthouse logs';
+
+			async function startAutomationRun(options: { keepsName?: boolean; scheduledChat?: boolean } = {}) {
+				const copilotApiService = new TestCopilotApiService();
+				copilotApiService.responsePromise = Promise.resolve('Lighthouse log review');
+				const { svc, agent, db, session: regularSession } = await setupTitleGeneration(copilotApiService);
+				if (options.keepsName !== undefined) {
+					getConfigurationService(svc).updateRootConfig({ [AgentHostAutomationRunKeepsNameConfigKey]: options.keepsName });
+				}
+				// eslint-disable-next-line local/code-no-bracket-notation-for-identifiers -- Exercise the production adapter without exposing a test-only API.
+				const execution = svc['_automationService']['_execution'];
+				const run: AutomationRunState = {
+					resource: 'ahp-automation-run:/zebra/1',
+					automation: 'ahp-automation:/zebra',
+					origin: { kind: AutomationRunOriginKind.Manual },
+					lifecycle: { status: AutomationRunStatus.Running, createdAt: new Date(0).toISOString(), startedAt: new Date(0).toISOString() },
+					sessions: [],
+					...(options.scheduledChat ? { _meta: withAgentHostScheduledChat(undefined, {}) } : {}),
+				};
+				const allocation = await execution.allocateSession({ provider: 'copilot' });
+				const session = await execution.createSession({ provider: 'copilot' }, run, allocation.session, undefined, automationName);
+				const chat = getStateManager(svc).getSessionState(session.toString())!.defaultChat!;
+				await execution.startSession(session, { text: prompt, origin: { kind: MessageKind.Automation } });
+				await waitForCondition(agent.onDidSendMessage, () => agent.sendMessageCalls.length === 1, 'automation turn should send');
+				const title = () => getStateManager(svc).getSessionState(session.toString())?.title;
+				const completeTurn = () => {
+					const turnId = getStateManager(svc).getActiveTurnId(chat)!;
+					agent.fireProgress({ kind: 'action', resource: URI.parse(chat), action: { type: ActionType.ChatResponsePart, turnId, part: { kind: ResponsePartKind.Markdown, id: 'answer', content: 'Done' } } });
+					agent.fireProgress({ kind: 'action', resource: URI.parse(chat), action: chatTurnComplete(turnId, 10) });
+				};
+				const rename = async (args: Record<string, unknown>) => {
+					try {
+						await agent.serverToolHost!.executeTool(chat, SessionServerToolName.RenameChat, args);
+						return 'renamed';
+					} catch (error) {
+						return (error as Error).message;
+					}
+				};
+				return { svc, db, session, chat, regularSession, copilotApiService, title, completeTurn, rename };
+			}
+
+			test('keeps the Automation\'s name through its first turn, later refinement and agent renames, on a host without client configuration', async () => {
+				const { svc, db, session, chat, copilotApiService, title, completeTurn, rename } = await startAutomationRun();
+				const afterFirstMessage = title();
+				const automaticRename = await rename({ title: 'Automatic agent title', automatic: true });
+				const explicitRename = await rename({ title: 'Agent title' });
+				completeTurn();
+				await timeout(0);
+				const afterTurn = { title: title(), persistedTitle: await db.getMetadata('customTitle'), utilityCalls: copilotApiService.utilityCalls.length, source: await db.getMetadata(SESSION_CUSTOM_TITLE_SOURCE_KEY) };
+
+				// A person's follow-up may still ask the agent to rename the run, and a person may rename it directly.
+				svc.dispatchAction(chat, chatTurnStarted('follow-up', 'Rename this chat to Lighthouse notes', '2026-01-01T00:00:00Z'), 'test-client', 1);
+				const personRename = await rename({ title: 'Lighthouse notes' });
+				const afterPersonRename = title();
+				svc.dispatchAction(session.toString(), { type: ActionType.SessionTitleChanged, title: 'Manual title' }, 'test-client', 2);
+				await waitForCondition(db.onDidChangeMetadata, async () => await db.getMetadata('customTitle') === 'Manual title', 'manual title should persist');
+
+				assert.deepStrictEqual({ afterFirstMessage, automaticRename, explicitRename, afterTurn, personRename, afterPersonRename, afterManualRename: title() }, {
+					afterFirstMessage: automationName,
+					// An automatic rename is accepted and applied in the background, where it is refused.
+					automaticRename: 'renamed',
+					explicitRename: 'rename_chat is unavailable: this automation run keeps its automation\'s name. A person can still rename it.',
+					afterTurn: { title: automationName, persistedTitle: automationName, utilityCalls: 0, source: AGENT_HOST_TITLE_SOURCE_USER },
+					personRename: 'renamed',
+					afterPersonRename: 'Lighthouse notes',
+					afterManualRename: 'Manual title',
+				});
+			});
+
+			test('judges a rename of the run by the turn that called rename_chat, not the run\'s own turn', async () => {
+				const { svc, session, chat, regularSession, title, completeTurn } = await startAutomationRun();
+				completeTurn();
+				await timeout(0);
+				// eslint-disable-next-line local/code-no-bracket-notation-for-identifiers -- Exercise the tool accessor's caller-aware path directly.
+				const renameFrom = async (callerChat: URI | undefined, newTitle: string) => svc['_renameChatFromTool'](session, URI.parse(chat), newTitle, callerChat).then(() => 'renamed', (error: Error) => error.message);
+				const refused = 'rename_chat is unavailable: this automation run keeps its automation\'s name. A person can still rename it.';
+
+				// A person's turn in the run does not let a rename from elsewhere through.
+				svc.dispatchAction(chat, chatTurnStarted('person-in-run', 'Hello', '2026-01-01T00:00:00Z'), 'test-client', 1);
+				const fromUnknownCaller = await renameFrom(undefined, 'Unknown caller title');
+				// A person's turn in another chat may rename the run by link.
+				const regularChat = buildDefaultChatUri(regularSession);
+				svc.dispatchAction(regularChat, chatTurnStarted('person-elsewhere', 'Rename the Zebra run to Lighthouse notes', '2026-01-01T00:00:00Z'), 'test-client', 2);
+				const fromPersonElsewhere = await renameFrom(URI.parse(regularChat), 'Lighthouse notes');
+				// Opting out afterward lets the agent rename an existing run again.
+				getConfigurationService(svc).updateRootConfig({ [AgentHostAutomationRunKeepsNameConfigKey]: false });
+				const afterOptOut = await renameFrom(undefined, 'Agent title');
+
+				assert.deepStrictEqual({ fromUnknownCaller, fromPersonElsewhere, afterOptOut, title: title() }, { fromUnknownCaller: refused, fromPersonElsewhere: 'renamed', afterOptOut: 'renamed', title: 'Agent title' });
+			});
+
+			for (const variant of ['opted out', 'scheduled chat'] as const) {
+				test(`uses automatic naming for a ${variant} run`, async () => {
+					const { copilotApiService, title, completeTurn, rename } = await startAutomationRun(variant === 'opted out' ? { keepsName: false } : { scheduledChat: true });
+					const afterFirstMessage = title();
+					completeTurn();
+					await waitForCondition(copilotApiService.onDidRequestUtility, () => copilotApiService.utilityCalls.length === 1, 'refinement should run');
+					const explicitRename = await rename({ title: 'Agent title' });
+					assert.deepStrictEqual({ afterFirstMessage, explicitRename, title: title() }, { afterFirstMessage: prompt, explicitRename: 'renamed', title: 'Agent title' });
+				});
+			}
+		});
 
 		test('deferred naming preserves local /rename without starting utility work', async () => {
 			const copilotApiService = new TestCopilotApiService();

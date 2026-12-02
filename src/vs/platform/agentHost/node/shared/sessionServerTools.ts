@@ -482,7 +482,8 @@ export interface IAgentServiceSessionServerToolAccessor {
 	/** Whether `provider` is registered and enabled, so it can start a new top-level session. */
 	readonly canCreateSessions: (provider: AgentProvider) => boolean;
 	readonly prepareChatWorkingDirectory: (session: URI, directory: URI, options: IAddSessionWorkingDirectoryOptions) => Promise<IPreparedChatWorkingDirectory>;
-	readonly renameChat: (session: URI, chat: URI, title: string) => Promise<IRenameTitleResult>;
+	/** Renames `chat`. `callerChat` is the chat whose turn invoked the tool, when known, for provenance checks. */
+	readonly renameChat: (session: URI, chat: URI, title: string, callerChat?: URI) => Promise<IRenameTitleResult>;
 	readonly reportToolError: (toolName: SessionServerToolName, error: unknown) => void;
 	/** Archives a session with all of its chats, as a client archiving it would. Rejects when the host refuses. */
 	readonly archiveSession: (session: URI) => Promise<void>;
@@ -1714,7 +1715,7 @@ export async function applyRenameChatTool(accessor: ISessionServerToolAccessor, 
 		const targetSession = getRenameChatSession(accessor, rawArgs, currentChannel);
 		const metadata = await accessor.getSession(targetSession);
 		const { session, chat, title } = getRenameChatArgs(rawArgs, metadata ? [metadata] : [], currentChannel, targetSession, accessor.getDefaultChat);
-		return accessor.renameChat(session, chat, title);
+		return accessor.renameChat(session, chat, title, currentChatUri(currentChannel));
 	};
 	if (isAutomaticTitleRename) {
 		void rename().catch(error => accessor.reportToolError(SessionServerToolName.RenameChat, error));

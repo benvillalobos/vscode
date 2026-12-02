@@ -129,6 +129,10 @@ A run session receives the copies as a static, host-owned active client created 
 
 After each create, update, or removal, the host deletes copies that no automation references, including those of a rejected capture. Copies used by a run session stay until the host restarts, because that session keeps using them in place for follow-up turns.
 
+### Run session names
+
+While `chat.automations.runSessions.keepAutomationName` is on (the default; experimental), a run that starts a new session names it after its Automation, and neither the first message nor the agent's automatic or explicit `rename_chat` replaces that name. A person can still rename the session, directly or by asking in a follow-up. Scheduled chats are captured user requests and keep ordinary chat naming. When the setting is off, new runs use automatic naming, and the agent can rename existing runs again; their current names stay until something renames them. The host details are in [the Agent Host guide](../platform/agentHost/AGENTS.md#automatic-titles).
+
 ### MCP authentication in runs
 
 When an MCP server in a run session reports that it requires authentication, the host sends a `vscode/requestMcpAuthentication` extension request to connected clients one at a time until one succeeds. A client never prompts: it supplies a token only if the user already signed in to and allowed that MCP server, pushes it through the regular `authenticate` command, and then reports success. The host asks once per session, server, and challenge. If no client can supply a token, the run continues without that server. Host-owned MCP authentication will replace this.

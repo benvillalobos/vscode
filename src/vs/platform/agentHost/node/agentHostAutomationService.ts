@@ -110,7 +110,8 @@ export interface IAgentHostAutomationExecution {
 	isSessionTemplateAvailable(template: AutomationSessionTemplate, reader?: IReader): boolean;
 	/** Chooses an unused session identity without reserving resources; callers may discard it without cleanup. */
 	allocateSession(template: AutomationSessionTemplate): Promise<{ readonly session: URI; readonly provider: string }>;
-	createSession(template: AutomationSessionTemplate, run: AutomationRunState, session: URI, activeClient?: SessionActiveClient): Promise<URI>;
+	/** `title` is the Automation's name, which the run session may keep instead of automatic first-turn or agent renames. */
+	createSession(template: AutomationSessionTemplate, run: AutomationRunState, session: URI, activeClient?: SessionActiveClient, title?: string): Promise<URI>;
 	getRecoverableSessionProvider(session: URI, expectedProvider?: string): Promise<string | undefined>;
 	deleteSession(session: URI, provider: string): Promise<void>;
 	startSession(session: URI, message: Message): Promise<void>;
@@ -1272,13 +1273,14 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 				...(definition.message.model === undefined && template.model !== undefined ? { model: template.model } : {}),
 				...(template.agent !== undefined ? { agent: template.agent } : {}),
 			};
+			const automationTitle = definition.title;
 			const startInNewSession = async () => {
 				const allocation = await this._execution.allocateSession(template);
 				const running = await this._enqueueMutation(() => this._markRunRunning(initialRun.resource, allocation));
 				if (!running) {
 					return;
 				}
-				const session = await this._execution.createSession({ ...template, provider: allocation.provider }, running, allocation.session, activeClient);
+				const session = await this._execution.createSession({ ...template, provider: allocation.provider }, running, allocation.session, activeClient, automationTitle);
 				const shouldStart = await this._enqueueMutation(() => this._linkRunSession(running.resource, session.toString(), configuration, allocation.provider, toSessionShape(template)));
 				if (!shouldStart) {
 					await this._execution.cancelSession(session);
