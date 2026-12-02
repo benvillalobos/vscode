@@ -922,7 +922,7 @@ export class AgentHostAutomationService extends Disposable implements IAgentHost
 	 */
 	private _publishNextWake(): void {
 		if (this._nextWakeReady) {
-			this._nextWake?.publish(getAgentHostNextWake(this._catalog, this._isAutomationsEnabled()));
+			this._nextWake?.publish(getAgentHostNextWake(this._catalog, this._isAutomationsEnabled(), Date.now()));
 		}
 	}
 

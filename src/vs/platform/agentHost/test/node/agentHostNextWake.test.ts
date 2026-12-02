@@ -9,8 +9,10 @@ import { URI } from '../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { runWithFakedTimers } from '../../../../base/test/common/timeTravelScheduler.js';
 import { NullLogService } from '../../../log/common/log.js';
-import { AgentHostNextWakeFile } from '../../node/agentHostNextWake.js';
+import { AgentHostNextWakeFile, getAgentHostNextWake } from '../../node/agentHostNextWake.js';
 import type { IAgentHostStorageWriter } from '../../node/agentHostStorageService.js';
+import { AutomationOperation, type AutomationEntry, type AutomationState } from '../../common/state/protocol/channels-automation/state.js';
+import { MessageKind } from '../../common/state/sessionState.js';
 
 class RecordingLogService extends NullLogService {
 	readonly errors: string[] = [];
@@ -65,6 +67,29 @@ suite('AgentHostNextWakeFile', () => {
 		]);
 	});
 
+	test('a publish during an in-flight write still leaves the latest wake on disk', async () => {
+		const file = disposables.add(new AgentHostNextWakeFile(resource, new NullLogService(), writer));
+		const wake = Date.UTC(2026, 0, 1, 1);
+		file.publish(wake);
+		await file.whenIdle();
+		let releaseRemove!: () => void;
+		const removing = new Promise<void>(resolve => releaseRemove = resolve);
+		const rm = writer.rm;
+		writer.rm = async path => { await removing; return rm(path); };
+		file.publish(undefined);
+		file.publish(wake);
+		releaseRemove();
+		await file.whenIdle();
+		const path = resource.fsPath.replace(/\\/g, '/');
+		assert.deepStrictEqual(operations.slice(-5), [
+			`rm ${path}`,
+			`mkdir ${path.slice(0, path.lastIndexOf('/'))}`,
+			`write ${path}.tmp "${wake} 2026-01-01T01:00:00.000Z\\n"`,
+			`rename ${path}.tmp -> ${path}`,
+			`rm ${path}.tmp`,
+		]);
+	});
+
 	test('surfaces a failed publish and retries the latest wake', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
 		const log = new RecordingLogService();
 		const file = disposables.add(new AgentHostNextWakeFile(resource, log, writer));
@@ -84,4 +109,39 @@ suite('AgentHostNextWakeFile', () => {
 			writes: ['fail', 'fail', 'write 02:00'],
 		});
 	}));
+});
+
+suite('getAgentHostNextWake', () => {
+
+	ensureNoDisposablesAreLeakedInTestSuite();
+
+	function entry(name: string, nextRunAt: string | undefined, enabled = true): AutomationEntry {
+		return {
+			resource: `ahp-automation:/${name}`,
+			definition: { title: name, message: { text: '', origin: { kind: MessageKind.Automation } }, session: {}, enabled, triggers: [] },
+			...(nextRunAt ? { nextRunAt } : {}),
+			runs: [],
+			operations: [AutomationOperation.Run],
+			createdAt: '2026-01-01T00:00:00.000Z',
+			modifiedAt: '2026-01-01T00:00:00.000Z',
+		};
+	}
+
+	test('publishes the earliest future occurrence, skipping overdue, disabled and manual-only entries', () => {
+		const now = Date.parse('2026-01-01T01:00:00.000Z');
+		const catalog: AutomationState = {
+			entries: [
+				entry('overdue-unrunnable', '2026-01-01T00:30:00.000Z'),
+				entry('disabled', '2026-01-01T01:05:00.000Z', false),
+				entry('manual-only', undefined),
+				entry('later', '2026-01-01T02:00:00.000Z'),
+				entry('next', '2026-01-01T01:10:00.000Z'),
+			],
+		};
+		assert.deepStrictEqual([
+			getAgentHostNextWake(catalog, true, now),
+			getAgentHostNextWake(catalog, false, now),
+			getAgentHostNextWake(undefined, true, now),
+		], [Date.parse('2026-01-01T01:10:00.000Z'), undefined, undefined]);
+	});
 });

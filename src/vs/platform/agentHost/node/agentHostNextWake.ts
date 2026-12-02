@@ -32,9 +32,11 @@ export interface IAgentHostNextWakePublisher {
 /**
  * Returns the earliest time, in epoch milliseconds, an Automation is due: the earliest pending schedule occurrence or
  * one-time trigger of an enabled Automation that may run. Consumed one-time triggers and manual-only Automations have
- * no pending occurrence, so they don't count.
+ * no pending occurrence, so they don't count. Occurrences before `now` don't count either: the running scheduler has
+ * already evaluated them and left them unclaimed, for example because their provider isn't available, and publishing
+ * one would hide every later deadline from the supervisor.
  */
-export function getAgentHostNextWake(catalog: AutomationState | undefined, automationsEnabled: boolean): number | undefined {
+export function getAgentHostNextWake(catalog: AutomationState | undefined, automationsEnabled: boolean, now: number): number | undefined {
 	if (!catalog || !automationsEnabled) {
 		return undefined;
 	}
@@ -44,7 +46,7 @@ export function getAgentHostNextWake(catalog: AutomationState | undefined, autom
 			continue;
 		}
 		const timestamp = Date.parse(automation.nextRunAt);
-		if (Number.isFinite(timestamp) && (next === undefined || timestamp < next)) {
+		if (Number.isFinite(timestamp) && timestamp >= now && (next === undefined || timestamp < next)) {
 			next = timestamp;
 		}
 	}
@@ -72,9 +74,11 @@ export class AgentHostNextWakeFile extends Disposable implements IAgentHostNextW
 
 	publish(nextWake: number | undefined): void {
 		this._desired = nextWake;
-		if (this._store.isDisposed || nextWake === this._written) {
+		if (this._store.isDisposed) {
 			return;
 		}
+		// Always queue: a write in flight may be replacing the file with an older value, and `_write` skips the
+		// follow-up when the file already holds the desired one.
 		this._retry.clear();
 		this._pending = this._throttler.queue(() => this._write());
 	}
