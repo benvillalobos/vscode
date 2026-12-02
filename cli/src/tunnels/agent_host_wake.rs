@@ -21,14 +21,24 @@
 //!
 //! Provisional file contract: one line, `<epochMillis> <ISO-8601>`. Only the
 //! first token is read. The file is absent when there is no scheduled work.
+//!
+//! Supervisors started with `--new-instance` can share a server data
+//! directory; a sibling `agent-host-next-wake.lock` lets only one of them
+//! wake the backend, and it doesn't while any of their backends runs, which
+//! each marks with a locked `agent-host-backend-*.lock` there. A supervisor
+//! with `--idle-timeout` stays up past its timeout only while the file holds
+//! a deadline it hasn't yet woken the backend for.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::watch;
+
 use crate::log;
 use crate::tunnels::agent_host::AgentHostManager;
 use crate::tunnels::idle_timeout::IdleSleeper;
+use crate::util::file_lock::{FileLock, Lock};
 
 /// Name of the next-wake file published by the agent host's scheduler.
 pub const NEXT_WAKE_FILE_NAME: &str = "agent-host-next-wake";
@@ -86,6 +96,117 @@ impl WakeState {
 			self.woken_for = Some(deadline);
 		}
 	}
+
+	/// Whether the file holds a valid deadline the backend hasn't yet been
+	/// started for at or after it. An idle-timeout supervisor stays up only
+	/// while this is true, so a missing, invalid or already-served overdue
+	/// deadline never keeps it alive.
+	pub fn has_pending_work(&self, contents: Option<&str>) -> bool {
+		contents
+			.and_then(parse_next_wake)
+			.is_some_and(|deadline| self.woken_for != Some(deadline))
+	}
+}
+
+/// Claims the right to wake the backend for `file`. Supervisors started with
+/// `--new-instance` can share a server data directory, and so a next-wake
+/// file; only the holder of this lock starts the backend for it, so a
+/// deadline never gets more than one waker. Returns `None` if another
+/// supervisor holds it or it can't be opened.
+pub fn try_acquire_observer(file: &Path) -> Option<FileLock> {
+	let parent = file.parent()?;
+	std::fs::create_dir_all(parent).ok()?;
+	let lock = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create(true)
+		.truncate(false)
+		.open(parent.join(format!("{NEXT_WAKE_FILE_NAME}.lock")))
+		.ok()?;
+	match FileLock::acquire(lock).ok()? {
+		Lock::Acquired(lock) => Some(lock),
+		Lock::AlreadyLocked(_) => None,
+	}
+}
+
+/// Prefix of the markers that backends hold next to the next-wake file.
+const BACKEND_MARKER_PREFIX: &str = "agent-host-backend-";
+
+/// Held by a supervisor while its backend runs, so supervisors that share
+/// the server data directory can see it; see [`any_backend_running`].
+/// Removes its marker when dropped.
+pub struct BackendMarker {
+	lock: Option<FileLock>,
+	path: PathBuf,
+}
+
+impl Drop for BackendMarker {
+	fn drop(&mut self) {
+		drop(self.lock.take());
+		let _ = std::fs::remove_file(&self.path);
+	}
+}
+
+/// Marks a backend as running in `dir`, the directory of the next-wake file.
+/// The marker is an exclusively locked file, so the operating system releases
+/// it if the supervisor dies without removing it.
+pub fn mark_backend_running(dir: &Path) -> Option<BackendMarker> {
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	std::fs::create_dir_all(dir).ok()?;
+	let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+	let path = dir.join(format!(
+		"{BACKEND_MARKER_PREFIX}{}-{id}.lock",
+		std::process::id()
+	));
+	// The name is unique to this call, so the only other holder can be a
+	// sibling's `any_backend_running` briefly checking the new file.
+	for _ in 0..5 {
+		let file = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(&path)
+			.ok()?;
+		match FileLock::acquire(file).ok()? {
+			Lock::Acquired(lock) => {
+				return Some(BackendMarker {
+					lock: Some(lock),
+					path,
+				})
+			}
+			Lock::AlreadyLocked(_) => std::thread::sleep(Duration::from_millis(10)),
+		}
+	}
+	None
+}
+
+/// Whether any supervisor's backend, including this supervisor's, is running
+/// in `dir`. Supervisors started with `--new-instance` can share a server
+/// data directory, and the backend that holds the wake lock must not start a
+/// second scheduler on the same storage while a sibling's backend runs.
+/// Markers left by a supervisor that died are unlocked and so don't count;
+/// they are left for their owner's process id to reuse rather than deleted
+/// here, which could race with a supervisor that is just taking its lock.
+pub fn any_backend_running(dir: &Path) -> bool {
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return false;
+	};
+	entries.flatten().any(|entry| {
+		let name = entry.file_name();
+		let name = name.to_string_lossy();
+		if !name.starts_with(BACKEND_MARKER_PREFIX) || !name.ends_with(".lock") {
+			return false;
+		}
+		let Ok(file) = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(entry.path())
+		else {
+			return false;
+		};
+		matches!(FileLock::acquire(file), Ok(Lock::AlreadyLocked(_)))
+	})
 }
 
 /// Decides the next step from the file contents (`None` when the file is
@@ -139,17 +260,55 @@ fn now_ms() -> u64 {
 
 /// Waits for scheduled work published to `file` and starts the backend for
 /// it while it isn't running. Never returns.
+///
+/// When `pending` is set, it is updated after every read with
+/// [`WakeState::has_pending_work`], so an idle-timeout supervisor can stay up
+/// for the deadline. A supervisor that can't claim the file (see
+/// [`try_acquire_observer`]) neither wakes the backend nor reports pending
+/// work, and retries the claim every [`POLL_INTERVAL`].
 pub async fn run_wake_loop(
 	log: log::Logger,
 	manager: Arc<AgentHostManager>,
 	file: PathBuf,
+	pending: Option<watch::Sender<bool>>,
 	sleeper: &dyn IdleSleeper,
 ) {
-	info!(log, "Agent host scheduled wake watching {}", file.display());
+	let mut observer = None;
+	let mut reported_unclaimed = false;
 	let mut state = WakeState::default();
 	loop {
+		if observer.is_none() {
+			observer = try_acquire_observer(&file);
+			if observer.is_none() {
+				if !reported_unclaimed {
+					reported_unclaimed = true;
+					info!(
+						log,
+						"Agent host scheduled wake for {} is handled by another supervisor",
+						file.display()
+					);
+				}
+				if let Some(pending) = &pending {
+					pending.send_replace(false);
+				}
+				sleeper.sleep(POLL_INTERVAL).await;
+				continue;
+			}
+			info!(log, "Agent host scheduled wake watching {}", file.display());
+		}
 		let contents = tokio::fs::read_to_string(&file).await.ok();
-		let running = manager.is_server_running().await;
+		if let Some(pending) = &pending {
+			let held = state.has_pending_work(contents.as_deref());
+			if pending.send_replace(held) != held {
+				info!(
+					log,
+					"Agent host scheduled wake {} an idle timeout",
+					if held { "holds" } else { "no longer holds" }
+				);
+			}
+		}
+		let running =
+			manager.is_server_running().await || file.parent().is_some_and(any_backend_running);
 		let now = now_ms();
 		match decide(&mut state, contents.as_deref(), running, now, Some(&log)) {
 			WakeDecision::Wait(duration) => sleeper.sleep(duration).await,
@@ -324,5 +483,41 @@ mod tests {
 			WakeDecision::Wait(POLL_INTERVAL)
 		);
 		assert_eq!(state.invalid.as_deref(), Some("soon"));
+	}
+
+	#[test]
+	fn only_work_not_yet_woken_for_is_pending() {
+		let mut state = WakeState::default();
+		let contents = format!("{} x", 10 * MINUTE);
+		assert!(!state.has_pending_work(None));
+		assert!(!state.has_pending_work(Some("soon")));
+		assert!(state.has_pending_work(Some(&contents)));
+		state.mark_woken(10 * MINUTE, 11 * MINUTE);
+		assert!(!state.has_pending_work(Some(&contents)));
+	}
+
+	#[test]
+	fn only_one_supervisor_observes_a_wake_file() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = next_wake_file(dir.path());
+		let first = try_acquire_observer(&file);
+		assert!(first.is_some());
+		assert!(try_acquire_observer(&file).is_none());
+		drop(first);
+		assert!(try_acquire_observer(&file).is_some());
+	}
+
+	#[test]
+	fn a_sibling_supervisors_backend_is_seen_while_it_runs() {
+		let dir = tempfile::tempdir().unwrap();
+		assert!(!any_backend_running(dir.path()));
+		let first = mark_backend_running(dir.path()).unwrap();
+		let second = mark_backend_running(dir.path()).unwrap();
+		assert!(any_backend_running(dir.path()));
+		drop(first);
+		assert!(any_backend_running(dir.path()));
+		drop(second);
+		assert!(!any_backend_running(dir.path()));
+		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 	}
 }

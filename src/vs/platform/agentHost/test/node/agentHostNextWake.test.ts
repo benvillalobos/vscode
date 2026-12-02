@@ -11,7 +11,7 @@ import { runWithFakedTimers } from '../../../../base/test/common/timeTravelSched
 import { NullLogService } from '../../../log/common/log.js';
 import { AgentHostNextWakeFile, getAgentHostNextWake } from '../../node/agentHostNextWake.js';
 import type { IAgentHostStorageWriter } from '../../node/agentHostStorageService.js';
-import { AutomationOperation, type AutomationEntry, type AutomationState } from '../../common/state/protocol/channels-automation/state.js';
+import { AutomationOperation, AutomationTriggerKind, type AutomationEntry, type AutomationState } from '../../common/state/protocol/channels-automation/state.js';
 import { MessageKind } from '../../common/state/sessionState.js';
 
 class RecordingLogService extends NullLogService {
@@ -143,5 +143,27 @@ suite('getAgentHostNextWake', () => {
 			getAgentHostNextWake(catalog, false, now),
 			getAgentHostNextWake(undefined, true, now),
 		], [Date.parse('2026-01-01T01:10:00.000Z'), undefined, undefined]);
+	});
+
+	test('keeps future intent for held work: a recurring Automation wakes at its next occurrence, and overdue one-time work is published only when nothing is due later', () => {
+		const now = Date.parse('2026-01-01T01:00:00.000Z');
+		const heldRecurring: AutomationEntry = {
+			...entry('held-recurring', '2026-01-01T00:30:00.000Z'),
+			definition: {
+				...entry('held-recurring', undefined).definition,
+				triggers: [{ kind: AutomationTriggerKind.Schedule, id: 'hourly', schedule: { expression: '30 * * * *', timeZone: 'UTC' } }],
+			},
+		};
+		const heldOneTime: AutomationEntry = {
+			...entry('held-one-time', '2026-01-01T00:45:00.000Z'),
+			definition: {
+				...entry('held-one-time', undefined).definition,
+				triggers: [{ kind: AutomationTriggerKind.OneTime, id: 'once', runAt: '2026-01-01T00:45:00.000Z' }],
+			},
+		};
+		assert.deepStrictEqual([
+			getAgentHostNextWake({ entries: [heldRecurring, heldOneTime] }, true, now),
+			getAgentHostNextWake({ entries: [heldOneTime] }, true, now),
+		], [Date.parse('2026-01-01T01:30:00.000Z'), Date.parse('2026-01-01T00:45:00.000Z')]);
 	});
 });

@@ -345,17 +345,16 @@ pub struct AgentHostArgs {
 	/// away. The server only stops itself after it has had no running
 	/// agent sessions and no clients for a while, so in-progress sessions
 	/// are never cut short. Unset (the default) means unlimited: a
-	/// manually started local host never self-terminates. A supervisor
-	/// with an idle timeout doesn't restart the server for scheduled
-	/// Automation work.
+	/// manually started local host never self-terminates. While scheduled
+	/// Automation work is pending that the supervisor hasn't yet restarted
+	/// the server for, it waits for that work instead of terminating.
 	#[clap(long)]
 	pub idle_timeout: Option<u64>,
 
 	/// Don't start the agent host server for scheduled Automation work while
 	/// no client is connected. By default, a supervisor that is still
 	/// running restarts the server shortly before the next scheduled work is
-	/// due, after the server stopped itself for lack of clients. Supervisors
-	/// started with `--idle-timeout` never do this.
+	/// due, after the server stopped itself for lack of clients.
 	#[clap(long)]
 	pub disable_scheduled_wake: bool,
 

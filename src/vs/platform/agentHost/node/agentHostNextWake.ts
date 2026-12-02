@@ -11,7 +11,9 @@ import { URI } from '../../../base/common/uri.js';
 import { generateUuid } from '../../../base/common/uuid.js';
 import { ILogService } from '../../log/common/log.js';
 import type { AutomationState } from '../common/state/sessionState.js';
-import { AutomationOperation } from '../common/state/protocol/channels-automation/state.js';
+import { AutomationOperation, AutomationTriggerKind } from '../common/state/protocol/channels-automation/state.js';
+import { nextAutomationCronOccurrence } from '../common/automationCron.js';
+import { getAgentHostOneTimeRun } from '../common/meta/agentHostAutomationsMeta.js';
 import { defaultAgentHostStorageWriter, type IAgentHostStorageWriter } from './agentHostStorageService.js';
 
 /**
@@ -32,25 +34,48 @@ export interface IAgentHostNextWakePublisher {
 /**
  * Returns the earliest time, in epoch milliseconds, an Automation is due: the earliest pending schedule occurrence or
  * one-time trigger of an enabled Automation that may run. Consumed one-time triggers and manual-only Automations have
- * no pending occurrence, so they don't count. Occurrences before `now` don't count either: the running scheduler has
- * already evaluated them and left them unclaimed, for example because their provider isn't available, and publishing
- * one would hide every later deadline from the supervisor.
+ * no pending occurrence, so they don't count.
+ *
+ * An occurrence before `now` was already evaluated by the running scheduler and held, for example because execution
+ * isn't available without client-supplied credentials. Held work is still scheduled work: a held recurring Automation
+ * contributes its next occurrence after `now`, and overdue one-time work is published only when nothing is due later,
+ * so it can't hide a later deadline from the supervisor.
  */
 export function getAgentHostNextWake(catalog: AutomationState | undefined, automationsEnabled: boolean, now: number): number | undefined {
 	if (!catalog || !automationsEnabled) {
 		return undefined;
 	}
 	let next: number | undefined;
+	let overdue: number | undefined;
 	for (const automation of catalog.entries) {
 		if (!automation.definition.enabled || !automation.operations.includes(AutomationOperation.Run) || !automation.nextRunAt) {
 			continue;
 		}
 		const timestamp = Date.parse(automation.nextRunAt);
-		if (Number.isFinite(timestamp) && timestamp >= now && (next === undefined || timestamp < next)) {
-			next = timestamp;
+		if (!Number.isFinite(timestamp)) {
+			continue;
+		}
+		if (timestamp >= now) {
+			next = Math.min(next ?? timestamp, timestamp);
+			continue;
+		}
+		for (const trigger of automation.definition.triggers) {
+			if (trigger.kind === AutomationTriggerKind.Schedule) {
+				try {
+					const occurrence = nextAutomationCronOccurrence(trigger.schedule.expression, trigger.schedule.timeZone, new Date(now)).getTime();
+					next = Math.min(next ?? occurrence, occurrence);
+				} catch {
+					// An invalid schedule never runs; the scheduler reports it.
+				}
+			} else if (trigger.kind === AutomationTriggerKind.OneTime && !getAgentHostOneTimeRun(automation)) {
+				const runAt = Date.parse(trigger.runAt);
+				if (Number.isFinite(runAt) && runAt < now) {
+					overdue = Math.min(overdue ?? runAt, runAt);
+				}
+			}
 		}
 	}
-	return next;
+	return next ?? overdue;
 }
 
 /** Atomically replaces, or removes, the next-wake file whenever the published time changes. */
@@ -107,7 +132,9 @@ export class AgentHostNextWakeFile extends Disposable implements IAgentHostNextW
 				} finally {
 					await this._writer.rm(temporaryPath);
 				}
-				this._logService.info(`[AgentHostNextWake] Published next wake: ${new Date(value).toISOString()}`);
+				this._logService.info(value < Date.now()
+					? `[AgentHostNextWake] Published overdue held work: ${new Date(value).toISOString()}`
+					: `[AgentHostNextWake] Published next wake: ${new Date(value).toISOString()}`);
 			}
 			this._written = value;
 		} catch (error) {
