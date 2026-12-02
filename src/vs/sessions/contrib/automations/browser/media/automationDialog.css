@@ -302,6 +302,15 @@
 	z-index: 2600;
 }
 
+/*
+ * Modal editors opened from the dialog (Manage Remotes) render above the
+ * dialog so the draft stays open behind them, but below the popup layer
+ * so their own menus and pickers still show.
+ */
+.automation-dialog-open .monaco-modal-editor-block.automation-dialog-child-modal-editor {
+	z-index: 2590 !important;
+}
+
 .automation-form {
 	display: flex;
 	flex-direction: column;

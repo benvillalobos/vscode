@@ -66,7 +66,9 @@ import { IAutomationDialogResult, IShowAutomationDialogOptions } from '../../../
 import { GitRefType, IGitRepository, IGitService } from '../../../../../workbench/contrib/git/common/gitService.js';
 import { IHostService } from '../../../../../workbench/services/host/browser/host.js';
 import { IWorkbenchLayoutService } from '../../../../../workbench/services/layout/browser/layoutService.js';
-import { workbenchInstantiationService } from '../../../../../workbench/test/browser/workbenchTestServices.js';
+import { TestEditorService, workbenchInstantiationService } from '../../../../../workbench/test/browser/workbenchTestServices.js';
+import { IEditorService } from '../../../../../workbench/services/editor/common/editorService.js';
+import { EditorInput } from '../../../../../workbench/common/editor/editorInput.js';
 import { Menus } from '../../../../../workbench/contrib/sessions/browser/menus.js';
 import { AgentsWindowMenus } from '../../../../browser/agentsWindowMenus.js';
 import { MobileSessionTypePicker } from '../../../../../workbench/contrib/sessions/browser/chat/mobile/mobileSessionTypePicker.js';
@@ -76,8 +78,9 @@ import { IAutomationSessionConfiguration, ISessionsProvider } from '../../../../
 import { ISessionsManagementService } from '../../../../../workbench/contrib/sessions/common/sessionsManagement.js';
 import { ISessionsProvidersService } from '../../../../../workbench/contrib/sessions/browser/sessionsProvidersService.js';
 import { AutomationDialogService } from '../../browser/automationDialogService.js';
-import { AutomationCustomizationSelection, AutomationIsolationGroupActionViewItem, AutomationSessionDraftSynchronizer, buildAutomationDisableConditions, canSelectAutomationWorkspace, getAutomationDialogProviders, getAutomationEndDateError, IFormState, IValidationState, isAutomationDialogPopupTarget, MobileAutomationsWorkspacePicker, registerAutomationDialogKeyboardNavigation, renderForm, shouldPassThroughAutomationDialogCommand, updateSaveButtonState } from '../../browser/automationDialog.js';
+import { AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS, AutomationCustomizationSelection, AutomationIsolationGroupActionViewItem, AutomationSessionDraftSynchronizer, buildAutomationDisableConditions, canSelectAutomationWorkspace, getAutomationDialogProviders, getAutomationEndDateError, IFormState, IValidationState, isAutomationDialogPopupTarget, MobileAutomationsWorkspacePicker, registerAutomationDialogKeyboardNavigation, renderForm, shouldPassThroughAutomationDialogCommand, updateSaveButtonState } from '../../browser/automationDialog.js';
 import { AutomationInputCompletions } from '../../browser/automationInputCompletions.js';
+import { AutomationRemoteRunBehavior, IAutomationRemoteRunBehavior } from '../../browser/automationRemoteRunBehavior.js';
 import { AutomationIsolationModel } from '../../common/isolationGroupModel.js';
 import { SessionHostKind } from '../../../../../workbench/services/sessions/browser/sessionHost.js';
 import { stubSessionHosts } from '../../../../../workbench/contrib/sessions/test/browser/sessionHostTestUtils.js';
@@ -110,7 +113,7 @@ suite('Automation dialog creation', () => {
 		assert.deepStrictEqual(actual, { session: true, chat: true });
 	});
 
-	function openDialog(options: IShowAutomationDialogOptions = {}, cloudConfigurationOrChoices?: IAutomationProviderConfiguration | IAutomationService['getCustomizationChoices'], sessionOverrides?: Partial<ISessionsManagementService>, repository?: IGitRepository, cloudCreatable = true, cloudEnabledAtOpen = true, canUpdate = true, inputEditorOptions?: IChatInputPartOptions['inputEditorOptions'], automationOverrides?: Partial<IAutomationService>) {
+	function openDialog(options: IShowAutomationDialogOptions = {}, cloudConfigurationOrChoices?: IAutomationProviderConfiguration | IAutomationService['getCustomizationChoices'], sessionOverrides?: Partial<ISessionsManagementService>, repository?: IGitRepository, cloudCreatable = true, cloudEnabledAtOpen = true, canUpdate = true, inputEditorOptions?: IChatInputPartOptions['inputEditorOptions'], automationOverrides?: Partial<IAutomationService>, remoteRunBehavior?: Partial<IAutomationRemoteRunBehavior>) {
 		const cloudConfiguration = typeof cloudConfigurationOrChoices === 'function' ? undefined : cloudConfigurationOrChoices;
 		const getCustomizationChoices = typeof cloudConfigurationOrChoices === 'function' ? cloudConfigurationOrChoices : undefined;
 		const configurationService = new TestConfigurationService();
@@ -221,6 +224,9 @@ suite('Automation dialog creation', () => {
 		instantiationService.stubInstance(MobileAutomationsWorkspacePicker, workspacePicker);
 		instantiationService.stubInstance(SessionModelSelection, { dispose: () => { } });
 		instantiationService.stubInstance(AutomationInputCompletions, { dispose: () => { } });
+		instantiationService.stubInstance(AutomationRemoteRunBehavior, { onDidChange: Event.None, requiresOpenEditor: () => false, openManageRemotes: async () => false, dispose: () => { }, ...remoteRunBehavior });
+		const activeEditorChanged = disposables.add(new Emitter<void>());
+		instantiationService.stub(IEditorService, 'onDidActiveEditorChange', activeEditorChanged.event);
 		const promptChanged = disposables.add(new Emitter<void>());
 		const promptInput = document.createElement('textarea');
 		const inputToolbarElement = DOM.$('div');
@@ -263,6 +269,7 @@ suite('Automation dialog creation', () => {
 		const nameInput = container.querySelector<HTMLInputElement>('.automation-form-input-host input')!;
 		return {
 			result, saveButton, cancelButton, nameInput, container, providers, actionWidgetService, sessionHostService, quickInputService,
+			editorService: instantiationService.get(IEditorService) as TestEditorService, activeEditorChanged,
 			getInputEditorOptions: () => inputCreations.flatMap(spy => spy.getCalls())
 				.filter(call => call.args[0] === ChatInputPart)
 				.map(call => (call.args[2] as IChatInputPartOptions).inputEditorOptions),
@@ -1178,6 +1185,106 @@ suite('Automation dialog creation', () => {
 			retryOwnership: undefined,
 			retryPreservedDraft: rejectedDraft,
 			result: committed[1],
+		});
+	});
+
+	test('Create explains that a remote needs VS Code open and links to Manage Remotes', async () => {
+		let requiresOpenEditor = true;
+		const changed = disposables.add(new Emitter<void>());
+		const opened: string[] = [];
+		const modalEditor = document.body.appendChild(document.createElement('div'));
+		modalEditor.classList.add('monaco-modal-editor-block');
+		disposables.add(toDisposable(() => modalEditor.remove()));
+		const isRaised = () => modalEditor.classList.contains(AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS);
+		const remotesEditor = upcastPartial<EditorInput>({});
+		let openSucceeds = false;
+		const dialog = openDialog({}, cloudConfiguration(), undefined, undefined, true, true, true, undefined, undefined, {
+			onDidChange: changed.event,
+			requiresOpenEditor: providerId => requiresOpenEditor && providerId === 'host',
+			openManageRemotes: async () => {
+				opened.push('manage');
+				if (openSucceeds) {
+					dialog.editorService.activeEditor = remotesEditor;
+				}
+				return openSucceeds;
+			},
+		});
+		const center = dialog.container.querySelector<HTMLElement>('.automation-dialog-notification-center')!;
+		const snapshot = () => ({
+			visible: center.style.display !== 'none',
+			severity: ['error', 'warning', 'info'].find(severity => center.classList.contains(severity)),
+			text: center.querySelector('.automation-dialog-notification-text')?.textContent,
+			links: Array.from(center.querySelectorAll<HTMLAnchorElement>('a.monaco-link'), link => ({ text: link.textContent, tabIndex: link.tabIndex })),
+		});
+		const clickLink = async () => {
+			center.querySelector<HTMLElement>('a.monaco-link')!.click();
+			await timeout(0);
+			return isRaised();
+		};
+		dialog.setName('Nightly');
+		const shown = snapshot();
+		const raisedBeforeLink = isRaised();
+		const raisedAfterFailedOpen = await clickLink();
+		openSucceeds = true;
+		const raisedAfterLink = await clickLink();
+		const raisedAfterReopen = await clickLink();
+		dialog.editorService.activeEditor = upcastPartial<EditorInput>({});
+		dialog.activeEditorChanged.fire();
+		const raisedAfterEditorChange = isRaised();
+		await clickLink();
+		const live = center.getAttribute('aria-live');
+		center.querySelector<HTMLElement>('a.monaco-link')!.focus();
+		requiresOpenEditor = false;
+		changed.fire();
+		const background = snapshot().visible;
+		const focusAfterLinkRemoved = document.activeElement === dialog.cancelButton ? 'cancel' : document.activeElement?.className;
+		requiresOpenEditor = true;
+		changed.fire();
+		const reshown = snapshot();
+		await dialog.setCloud(true);
+		const cloud = snapshot();
+		const name = dialog.nameInput.value;
+		dialog.cancelButton.click();
+		await dialog.result;
+		assert.deepStrictEqual({ shown, opened, raisedBeforeLink, raisedAfterFailedOpen, raisedAfterLink, raisedAfterReopen, raisedAfterEditorChange, raisedAfterClose: isRaised(), live, background, focusAfterLinkRemoved, reshown: reshown.visible, cloud: cloud.visible, name }, {
+			shown: {
+				visible: true,
+				severity: 'info',
+				text: 'This automation requires VS Code to be open on the remote. Change this setting in Manage Remotes.',
+				links: [{ text: 'Manage Remotes', tabIndex: 0 }],
+			},
+			opened: ['manage', 'manage', 'manage', 'manage'],
+			raisedBeforeLink: false,
+			raisedAfterFailedOpen: false,
+			raisedAfterLink: true,
+			raisedAfterReopen: true,
+			raisedAfterEditorChange: false,
+			raisedAfterClose: false,
+			live: 'polite',
+			background: false,
+			focusAfterLinkRemoved: 'cancel',
+			reshown: true,
+			cloud: false,
+			name: 'Nightly',
+		});
+	});
+
+	test('the remote VS Code requirement yields to warnings and is not shown when editing', async () => {
+		const remoteRunBehavior: Partial<IAutomationRemoteRunBehavior> = { requiresOpenEditor: () => true };
+		const created = openDialog({}, cloudConfiguration(), undefined, undefined, true, true, true, undefined, undefined, remoteRunBehavior);
+		const center = created.container.querySelector<HTMLElement>('.automation-dialog-notification-center')!;
+		created.failWorkspaceSelection('Folder unavailable');
+		const withError = { severity: ['error', 'warning', 'info'].find(severity => center.classList.contains(severity)), text: center.querySelector('.automation-dialog-notification-text')?.textContent };
+		created.cancelButton.click();
+		await created.result;
+		const edited = openDialog({ existing: eventAutomation({ issues: { types: ['opened'], opaque: true } }) }, eventConfiguration(), undefined, undefined, true, true, true, undefined, undefined, remoteRunBehavior);
+		const editCenter = edited.container.querySelector<HTMLElement>('.automation-dialog-notification-center')!;
+		const editVisible = editCenter.style.display !== 'none' && !!editCenter.querySelector('.automation-dialog-notification-text')?.textContent?.includes('requires VS Code to be open');
+		edited.cancelButton.click();
+		await edited.result;
+		assert.deepStrictEqual({ withError, editShowsRemoteRequirement: editVisible }, {
+			withError: { severity: 'error', text: 'Folder unavailable' },
+			editShowsRemoteRequirement: false,
 		});
 	});
 
@@ -5161,13 +5268,23 @@ suite('Automation branch picker', () => {
 		const suggestWidget = document.createElement('div');
 		suggestWidget.classList.add('suggest-widget');
 		const suggestion = suggestWidget.appendChild(document.createElement('div'));
+		const modalEditor = document.createElement('div');
+		modalEditor.classList.add('monaco-modal-editor-block');
+		const modalEditorItem = modalEditor.appendChild(document.createElement('button'));
+		const childModalEditor = document.createElement('div');
+		childModalEditor.classList.add('monaco-modal-editor-block', AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS);
+		const childModalEditorItem = childModalEditor.appendChild(document.createElement('button'));
 
 		assert.deepStrictEqual({
 			sheet: isAutomationDialogPopupTarget(sheetItem),
 			suggestion: isAutomationDialogPopupTarget(suggestion),
+			modalEditor: isAutomationDialogPopupTarget(modalEditorItem),
+			childModalEditor: isAutomationDialogPopupTarget(childModalEditorItem),
 		}, {
 			sheet: true,
 			suggestion: true,
+			modalEditor: false,
+			childModalEditor: true,
 		});
 	});
 

@@ -80,6 +80,8 @@ import { ISessionsManagementService } from '../../../../workbench/contrib/sessio
 import { IAutomationSessionConfiguration } from '../../../../workbench/contrib/sessions/common/sessionsProvider.js';
 import { showMobileWorkspacePickerSheet, shouldUseMobileWorkspacePickerSheet } from '../../../../workbench/contrib/sessions/browser/chat/mobile/mobileWorkspacePickerSheet.js';
 import { AutomationInputCompletions } from './automationInputCompletions.js';
+import { IAutomationRemoteRunBehavior } from './automationRemoteRunBehavior.js';
+import { OPEN_REMOTES_EDITOR_COMMAND_ID } from '../../../../workbench/contrib/sessions/common/sessionCommands.js';
 import { AutomationTriggerEditor, IAutomationTriggerFormState } from './automationTriggerEditor.js';
 import { AutomationCronInput } from './automationCronInput.js';
 import { NewChatModelPickerService, INewChatModelPickerService } from '../../../../workbench/contrib/sessions/browser/chat/newChatModelPicker.js';
@@ -109,10 +111,13 @@ const INTERVALS: { readonly value: AutomationInterval; readonly label: string }[
 	{ value: 'cron', label: localize('automation.interval.cron', "Cron") },
 ];
 
+/** Marks a modal editor opened from a dialog link, so it renders above the dialog and receives focus. */
+export const AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS = 'automation-dialog-child-modal-editor';
+
 // Picker popups mount outside the dialog, so allow their focus targets through its focus trap.
 export function isAutomationDialogPopupTarget(relatedTarget: HTMLElement): boolean {
 	return isMobilePickerSheetTarget(relatedTarget) || !!relatedTarget.closest(
-		'.context-view, .quick-input-widget, .monaco-menu-container, .monaco-hover, .monaco-hover-content, .suggest-widget'
+		`.context-view, .quick-input-widget, .monaco-menu-container, .monaco-hover, .monaco-hover-content, .suggest-widget, .monaco-modal-editor-block.${AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS}`
 	);
 }
 
@@ -321,15 +326,18 @@ interface IRenderFormHandle {
 	readonly refreshDisableConditionsWarning: () => void;
 }
 
-export type AutomationDialogMessageSource = 'immutableSettings' | 'repositoryWarning' | 'targetValidation' | 'scheduleValidation' | 'toolCatalogError' | 'operationError' | 'saveError';
+export type AutomationDialogMessageSource = 'immutableSettings' | 'repositoryWarning' | 'targetValidation' | 'scheduleValidation' | 'toolCatalogError' | 'operationError' | 'saveError' | 'remoteRunBehavior';
 
 export interface IAutomationDialogMessage {
 	readonly severity: 'info' | 'warning' | 'error';
+	/** Plain text, or linked text (`[label](href)`) when {@link openLink} is set. */
 	readonly text: string;
 	readonly action?: {
 		readonly label: string;
 		readonly run: () => void;
 	};
+	/** Renders the text's links inline and opens them with this callback. */
+	readonly openLink?: (href: string) => Promise<boolean>;
 }
 
 export type AutomationSessionDraftTarget =
@@ -1122,6 +1130,7 @@ export function renderForm(
 	setDialogMessage: (source: AutomationDialogMessageSource, message: IAutomationDialogMessage | undefined) => void = () => { },
 	focusDialogMessage: () => void = () => { },
 	inputEditorOptions?: IChatInputPartOptions['inputEditorOptions'],
+	remoteRunBehavior?: IAutomationRemoteRunBehavior,
 ): IRenderFormHandle {
 	let reloadCustomizations: () => void = () => { };
 	const validateForm = revalidate;
@@ -1459,8 +1468,20 @@ export function renderForm(
 			state.targetDisabledReason = undefined;
 			state.targetPending = { message: localize('automation.form.connectingCloud', "Connecting to cloud automations...") };
 		}
+		updateRemoteRunBehaviorMessage();
 		onDidChangeSessionTarget.fire();
 	};
+	const updateRemoteRunBehaviorMessage = () => {
+		const show = !isEdit && !runInCloud.get() && !!remoteRunBehavior?.requiresOpenEditor(state.providerId);
+		setDialogMessage('remoteRunBehavior', show && remoteRunBehavior ? {
+			severity: 'info',
+			text: localize('automation.form.remoteRequiresOpenEditor', "This automation requires VS Code to be open on the remote. Change this setting in [Manage Remotes]({0}).", `command:${OPEN_REMOTES_EDITOR_COMMAND_ID}`),
+			openLink: () => remoteRunBehavior.openManageRemotes(),
+		} : undefined);
+	};
+	if (remoteRunBehavior) {
+		disposables.add(remoteRunBehavior.onDidChange(() => updateRemoteRunBehaviorMessage()));
+	}
 	disposables.add(autorun(reader => {
 		const modelTarget = sessionTypePicker.modelTargetChatSessionType.read(reader);
 		if (modelTarget) {

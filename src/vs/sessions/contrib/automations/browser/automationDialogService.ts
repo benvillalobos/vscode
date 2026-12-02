@@ -15,6 +15,7 @@ import { Codicon } from '../../../../base/common/codicons.js';
 import { getErrorMessage, isCancellationError } from '../../../../base/common/errors.js';
 import { DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { isWindows } from '../../../../base/common/platform.js';
+import { parseLinkedText } from '../../../../base/common/linkedText.js';
 import { equals } from '../../../../base/common/objects.js';
 import { localize } from '../../../../nls.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -23,6 +24,7 @@ import { IContextViewService } from '../../../../platform/contextview/browser/co
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IHoverService } from '../../../../platform/hover/browser/hover.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
+import { Link } from '../../../../platform/opener/browser/link.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
@@ -36,12 +38,14 @@ import { automationScheduleToLocal, automationScheduleToUTC } from '../../../../
 import { IAutomationDialogResult, IAutomationDialogService, IShowAutomationDialogOptions } from '../../../../workbench/contrib/chat/common/automations/automationDialogService.js';
 import { AutomationRepositoryOwnershipUnavailableError, IAutomationService, ICreateAutomationOptions, IUpdateAutomationOptions } from '../../../../workbench/contrib/chat/common/automations/automationService.js';
 import { IHostService } from '../../../../workbench/services/host/browser/host.js';
+import { IEditorService } from '../../../../workbench/services/editor/common/editorService.js';
 import { IWorkbenchLayoutService } from '../../../../workbench/services/layout/browser/layoutService.js';
 import { ISessionsManagementService } from '../../../../workbench/contrib/sessions/common/sessionsManagement.js';
 import { IChatViewFactory } from '../../../../workbench/contrib/sessions/browser/chatViewFactory.js';
 import { IAutomationSessionConfiguration } from '../../../../workbench/contrib/sessions/common/sessionsProvider.js';
-import { AutomationDialogMessageSource, AutomationSessionConfigurationCapture, buildAutomationDisableConditions, createAutomationTarget, getAutomationDialogProviders, IAutomationDialogMessage, IFormState, IValidationState, isAutomationDialogPopupTarget, registerAutomationDialogKeyboardNavigation, renderForm, shouldPassThroughAutomationDialogCommand, updateSaveButtonState } from './automationDialog.js';
+import { AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS, AutomationDialogMessageSource, AutomationSessionConfigurationCapture, buildAutomationDisableConditions, createAutomationTarget, getAutomationDialogProviders, IAutomationDialogMessage, IFormState, IValidationState, isAutomationDialogPopupTarget, registerAutomationDialogKeyboardNavigation, renderForm, shouldPassThroughAutomationDialogCommand, updateSaveButtonState } from './automationDialog.js';
 import { AutomationDialogTelemetry } from './automationTelemetry.js';
+import { AutomationRemoteRunBehavior } from './automationRemoteRunBehavior.js';
 
 const $ = DOM.$;
 
@@ -96,6 +100,7 @@ export class AutomationDialogService implements IAutomationDialogService {
 		@IHoverService private readonly hoverService: IHoverService,
 		@IQuickInputService private readonly quickInputService: IQuickInputService,
 		@IChatViewFactory private readonly chatViewFactory: IChatViewFactory,
+		@IEditorService private readonly editorService: IEditorService,
 	) { }
 
 	async showAutomationDialog(options: IShowAutomationDialogOptions): Promise<IAutomationDialogResult | undefined> {
@@ -193,9 +198,43 @@ export class AutomationDialogService implements IAutomationDialogService {
 		let notificationIcon: HTMLElement | undefined;
 		let notificationText: HTMLElement | undefined;
 		let notificationAction: Button | undefined;
+		const notificationLinks = disposables.add(new DisposableStore());
+		// Only the modal editor a link opens is raised above the dialog, and only while it stays the
+		// active editor. Modal editors already open (e.g. the Automations editor that launched
+		// Duplicate) must stay behind the dialog, even though the modal part reuses their block.
+		const childModalEditor = disposables.add(new MutableDisposable());
+		let openingDialogLink = false;
+		const isPopupTarget = (target: HTMLElement) => isAutomationDialogPopupTarget(target)
+			|| (openingDialogLink && !!target.closest('.monaco-modal-editor-block'));
+		const openDialogLink = async (openLink: NonNullable<IAutomationDialogMessage['openLink']>, href: string) => {
+			// The editor focuses itself while opening, before it can be tagged below.
+			openingDialogLink = true;
+			let opened: boolean;
+			try {
+				opened = await openLink(href);
+			} finally {
+				openingDialogLink = false;
+			}
+			const openedEditor = this.editorService.activeEditor;
+			const modalEditor = Array.from(this.layoutService.mainContainer.children).findLast(element => element.classList.contains('monaco-modal-editor-block'));
+			if (!opened || disposables.isDisposed || !openedEditor || !modalEditor) {
+				return;
+			}
+			const store = new DisposableStore();
+			childModalEditor.clear();
+			modalEditor.classList.add(AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS);
+			store.add(toDisposable(() => modalEditor.classList.remove(AUTOMATION_DIALOG_CHILD_MODAL_EDITOR_CLASS)));
+			store.add(this.editorService.onDidActiveEditorChange(() => {
+				if (this.editorService.activeEditor !== openedEditor) {
+					childModalEditor.clear();
+				}
+			}));
+			childModalEditor.value = store;
+		};
+		let notificationLinkElements: readonly HTMLElement[] = [];
 		let activeNotificationAction: IAutomationDialogMessage['action'];
 		let renderedNotification: { readonly source: AutomationDialogMessageSource; readonly severity: IAutomationDialogMessage['severity']; readonly text: string; readonly actionLabel: string | undefined } | undefined;
-		const messagePriority: readonly AutomationDialogMessageSource[] = ['operationError', 'saveError', 'targetValidation', 'scheduleValidation', 'toolCatalogError', 'immutableSettings', 'repositoryWarning'];
+		const messagePriority: readonly AutomationDialogMessageSource[] = ['operationError', 'saveError', 'targetValidation', 'scheduleValidation', 'toolCatalogError', 'immutableSettings', 'repositoryWarning', 'remoteRunBehavior'];
 		const updateNotificationCenter = () => {
 			const candidate = messagePriority
 				.map(source => ({ source, message: dialogMessages.get(source) }))
@@ -213,6 +252,19 @@ export class AutomationDialogService implements IAutomationDialogService {
 				return;
 			}
 			renderedNotification = next;
+			const restoreLinkFocus = notificationLinkElements.some(link => DOM.isAncestorOfActiveElement(link));
+			renderNotification(message);
+			if (restoreLinkFocus) {
+				// The focused link was removed with the previous message; keep focus inside the dialog.
+				(notificationLinkElements[0] ?? (message ? notificationCenter : cancelButton?.element))?.focus();
+			}
+		};
+		const renderNotification = (message: IAutomationDialogMessage | undefined) => {
+			if (!notificationCenter || !notificationIcon || !notificationText) {
+				return;
+			}
+			notificationLinks.clear();
+			notificationLinkElements = [];
 			if (message) {
 				DOM.show(notificationCenter);
 				notificationCenter.setAttribute('aria-hidden', 'false');
@@ -228,12 +280,28 @@ export class AutomationDialogService implements IAutomationDialogService {
 				DOM.setVisibility(!!message?.action, notificationAction.element);
 			}
 			if (!message) {
+				DOM.clearNode(notificationText);
 				return;
 			}
 			notificationCenter.setAttribute('role', message.severity === 'error' ? 'alert' : 'status');
 			DOM.clearNode(notificationIcon);
 			DOM.append(notificationIcon, renderIcon(message.severity === 'error' ? Codicon.error : message.severity === 'warning' ? Codicon.warning : Codicon.info)).setAttribute('aria-hidden', 'true');
-			notificationText.textContent = message.text;
+			const openLink = message.openLink;
+			if (!openLink) {
+				notificationText.textContent = message.text;
+				return;
+			}
+			DOM.clearNode(notificationText);
+			const links: HTMLElement[] = [];
+			for (const node of parseLinkedText(message.text).nodes) {
+				if (typeof node === 'string') {
+					notificationText.append(node);
+				} else {
+					notificationLinks.add(this.instantiationService.createInstance(Link, notificationText, node, { opener: href => openDialogLink(openLink, href) }));
+					links.push(notificationText.lastElementChild as HTMLElement);
+				}
+			}
+			notificationLinkElements = links;
 		};
 		const setDialogMessage = (source: AutomationDialogMessageSource, message: IAutomationDialogMessage | undefined) => {
 			if (message) {
@@ -437,7 +505,7 @@ export class AutomationDialogService implements IAutomationDialogService {
 				type: 'none',
 				extraClasses: ['automation-dialog'],
 				disableDefaultAction: true,
-				isExternalFocusAllowed: isAutomationDialogPopupTarget,
+				isExternalFocusAllowed: isPopupTarget,
 				// textLinkForeground stamps inline styles onto chat input picker chips.
 				dialogStyles: { ...defaultDialogStyles, textLinkForeground: undefined },
 				renderFooter: container => {
@@ -454,7 +522,8 @@ export class AutomationDialogService implements IAutomationDialogService {
 					notificationAction = disposables.add(new Button(notificationCenter, { ...defaultButtonStyles, secondary: true }));
 					disposables.add(notificationAction.onDidClick(() => activeNotificationAction?.run()));
 					disposables.add(DOM.addDisposableListener(notificationCenter, DOM.EventType.MOUSE_DOWN, event => {
-						if (!notificationAction?.element.contains(event.target as Node)) {
+						const target = event.target as Node;
+						if (!notificationAction?.element.contains(target) && !notificationLinkElements.some(link => link.contains(target))) {
 							event.preventDefault();
 						}
 					}));
@@ -502,7 +571,7 @@ export class AutomationDialogService implements IAutomationDialogService {
 					const scrollable = DOM.append(container, $('.automation-dialog-scrollable'));
 					const formPane = DOM.append(scrollable, $('.automation-form-pane'));
 					const form = DOM.append(formPane, $('.automation-form'));
-					const handle = renderForm(form, state, disposables, validation, () => revalidate(), this.instantiationService, this.contextKeyService, this.contextViewService, this.configurationService, this.layoutService, this.logService, this.sessionsManagementService, this.workspaceTrustRequestService, initial?.prompt ?? '', initialTarget, initialSessionConfiguration, allowedProviders, providerId => this.automationService.getProviderConfiguration?.(providerId), isEdit, { service: this.automationService, hoverService: this.hoverService, existingId: existing?.id }, error => setDialogMessage('operationError', { severity: 'error', text: getErrorMessage(error) }), this.quickInputService, setRepositoryWarningVisible, setDialogMessage, () => notificationCenter?.focus(), this.chatViewFactory.inputEditorOptions);
+					const handle = renderForm(form, state, disposables, validation, () => revalidate(), this.instantiationService, this.contextKeyService, this.contextViewService, this.configurationService, this.layoutService, this.logService, this.sessionsManagementService, this.workspaceTrustRequestService, initial?.prompt ?? '', initialTarget, initialSessionConfiguration, allowedProviders, providerId => this.automationService.getProviderConfiguration?.(providerId), isEdit, { service: this.automationService, hoverService: this.hoverService, existingId: existing?.id }, error => setDialogMessage('operationError', { severity: 'error', text: getErrorMessage(error) }), this.quickInputService, setRepositoryWarningVisible, setDialogMessage, () => notificationCenter?.focus(), this.chatViewFactory.inputEditorOptions, isEdit ? undefined : disposables.add(this.instantiationService.createInstance(AutomationRemoteRunBehavior)));
 					getPrompt = handle.getPrompt;
 					getSessionConfiguration = handle.getSessionConfiguration;
 					getBranch = handle.getBranch;
@@ -518,11 +587,12 @@ export class AutomationDialogService implements IAutomationDialogService {
 						DOM.getWindow(container),
 						() => [
 							...getFocusableElements(),
+							...notificationLinkElements,
 							...(notificationAction ? [notificationAction.element] : []),
 							...(saveButton ? [saveButton.element] : []),
 							...(cancelButton ? [cancelButton.element] : []),
 						],
-						isAutomationDialogPopupTarget,
+						isPopupTarget,
 						() => !saveInProgress && handle.acceptPromptSuggestion(),
 						() => !saveInProgress && handle.cancelInputPopup(),
 					));
